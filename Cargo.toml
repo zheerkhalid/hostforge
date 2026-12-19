@@ -1,0 +1,77 @@
+[package]
+name = "hostforge"
+version = "1.0.0"
+edition = "2021"
+description = "HostForge - SSH client and host manager for Windows: saved hosts, encrypted keychain, tabs, command history, SFTP and port forwarding"
+authors = ["Zheer Khalid (https://zheer.dev)"]
+homepage = "https://zheer.dev"
+repository = "https://github.com/zheerkhalid/hostforge"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "hostforge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "HostForge"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Native open/save dialogs.
+rfd = { version = "0.15", default-features = false }
+# SSH: pure Rust, ring crypto backend (no OpenSSL, no CMake).
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs"] }
+rand = "0.10"
+# Terminal emulation core (VT100 / xterm parsing, scrollback, alternate screen, mouse modes).
+vt100 = "0.18"
+unicode-width = "0.2"
+# Keychain: Argon2id key derivation and XChaCha20-Poly1305 for the master password and backups.
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+getrandom = "0.2"
+base64 = "0.22"
+sha2 = "0.10"
+# PuTTY saved sessions (read only when the user clicks Import).
+winreg = "0.52"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_Xps",
+    "Win32_System_Console",
+    "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+tiny-skia = "0.11"
+embed-resource = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[dev-dependencies]
+vt100 = "0.18"

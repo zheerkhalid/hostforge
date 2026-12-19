@@ -1,0 +1,339 @@
+//! Hosts, groups, port-forwarding rules and settings. Nothing in here is
+//! secret: passwords, private keys, history and snippets live in the vault.
+
+use serde::{Deserialize, Serialize};
+
+pub fn new_id() -> String {
+    let b: [u8; 8] = crate::crypto::random_bytes();
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AuthMethod {
+    #[default]
+    Password,
+    Key,
+    Agent,
+}
+
+impl AuthMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthMethod::Password => "Password",
+            AuthMethod::Key => "Private key",
+            AuthMethod::Agent => "SSH agent (Pageant / Windows OpenSSH)",
+        }
+    }
+}
+
+/// Colour labels for hosts and tabs.
+pub const LABELS: [(&str, [u8; 3]); 8] = [
+    ("Red", [0xef, 0x44, 0x44]),
+    ("Orange", [0xf5, 0x9e, 0x0b]),
+    ("Yellow", [0xea, 0xc5, 0x08]),
+    ("Green", [0x22, 0xc5, 0x5e]),
+    ("Teal", [0x14, 0xb8, 0xa6]),
+    ("Blue", [0x3b, 0x82, 0xf6]),
+    ("Purple", [0xa8, 0x55, 0xf7]),
+    ("Pink", [0xec, 0x48, 0x99]),
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Host {
+    pub id: String,
+    pub name: String,
+    pub group: String,
+    pub tags: Vec<String>,
+    /// Index into [`LABELS`].
+    pub color: Option<u8>,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub auth: AuthMethod,
+    /// Key in the keychain, for [`AuthMethod::Key`].
+    pub key_id: Option<String>,
+    /// Another saved host to connect through (ProxyJump).
+    pub jump: Option<String>,
+    /// Seconds between keep-alive messages; 0 turns them off.
+    pub keepalive: u32,
+    /// Record the commands typed in this host's tabs.
+    pub history: bool,
+    /// Typed into the shell after it opens.
+    pub startup_command: String,
+    pub notes: String,
+    pub last_used: i64,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Host {
+            id: new_id(),
+            name: String::new(),
+            group: String::new(),
+            tags: Vec::new(),
+            color: None,
+            address: String::new(),
+            port: 22,
+            username: String::new(),
+            auth: AuthMethod::Password,
+            key_id: None,
+            jump: None,
+            keepalive: 30,
+            history: true,
+            startup_command: String::new(),
+            notes: String::new(),
+            last_used: 0,
+        }
+    }
+}
+
+impl Host {
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.address.clone()
+        } else {
+            self.name.clone()
+        }
+    }
+    pub fn target(&self) -> String {
+        let user = if self.username.is_empty() { String::new() } else { format!("{}@", self.username) };
+        if self.port == 22 {
+            format!("{user}{}", self.address)
+        } else {
+            format!("{user}{}:{}", self.address, self.port)
+        }
+    }
+    pub fn matches(&self, q: &str) -> bool {
+        if q.is_empty() {
+            return true;
+        }
+        let q = q.to_lowercase();
+        q.split_whitespace().all(|w| {
+            self.name.to_lowercase().contains(w)
+                || self.address.to_lowercase().contains(w)
+                || self.username.to_lowercase().contains(w)
+                || self.group.to_lowercase().contains(w)
+                || self.tags.iter().any(|t| t.to_lowercase().contains(w))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ForwardKind {
+    /// A port on this PC reaches a host:port seen from the server (`ssh -L`).
+    #[default]
+    Local,
+    /// A port on the server reaches a host:port seen from this PC (`ssh -R`).
+    Remote,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Forward {
+    pub id: String,
+    pub name: String,
+    pub host_id: String,
+    pub kind: ForwardKind,
+    pub bind_addr: String,
+    pub bind_port: u16,
+    pub dest_host: String,
+    pub dest_port: u16,
+    /// Start this rule together with the host's first terminal tab.
+    pub with_terminal: bool,
+}
+
+impl Default for Forward {
+    fn default() -> Self {
+        Forward {
+            id: new_id(),
+            name: String::new(),
+            host_id: String::new(),
+            kind: ForwardKind::Local,
+            bind_addr: "127.0.0.1".into(),
+            bind_port: 8080,
+            dest_host: "127.0.0.1".into(),
+            dest_port: 80,
+            with_terminal: false,
+        }
+    }
+}
+
+impl Forward {
+    pub fn describe(&self) -> String {
+        match self.kind {
+            ForwardKind::Local => format!("{}:{} → {}:{} (via server)", self.bind_addr, self.bind_port, self.dest_host, self.dest_port),
+            ForwardKind::Remote => format!("server {}:{} → {}:{} (this PC)", self.bind_addr, self.bind_port, self.dest_host, self.dest_port),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Store {
+    pub hosts: Vec<Host>,
+    pub forwards: Vec<Forward>,
+    /// Groups in display order (so empty groups survive).
+    pub groups: Vec<String>,
+}
+
+impl Store {
+    pub fn load(path: &std::path::Path) -> Store {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::paths::write_atomic(path, &json).map_err(|e| format!("Could not save the hosts: {e}"))
+    }
+    pub fn host(&self, id: &str) -> Option<&Host> {
+        self.hosts.iter().find(|h| h.id == id)
+    }
+    pub fn host_mut(&mut self, id: &str) -> Option<&mut Host> {
+        self.hosts.iter_mut().find(|h| h.id == id)
+    }
+    /// All group names: the ordered list plus any used by a host.
+    pub fn all_groups(&self) -> Vec<String> {
+        let mut g = self.groups.clone();
+        for h in &self.hosts {
+            if !h.group.is_empty() && !g.contains(&h.group) {
+                g.push(h.group.clone());
+            }
+        }
+        g
+    }
+    pub fn all_tags(&self) -> Vec<String> {
+        let mut t: Vec<String> = self.hosts.iter().flat_map(|h| h.tags.iter().cloned()).collect();
+        t.sort_by_key(|s| s.to_lowercase());
+        t.dedup();
+        t
+    }
+    /// Removes a host and everything that refers to it.
+    pub fn remove_host(&mut self, id: &str) {
+        self.hosts.retain(|h| h.id != id);
+        self.forwards.retain(|f| f.host_id != id);
+        for h in &mut self.hosts {
+            if h.jump.as_deref() == Some(id) {
+                h.jump = None;
+            }
+        }
+    }
+    /// The jump chain for a host, outermost first. Errors on loops or missing hosts.
+    pub fn jump_chain(&self, id: &str) -> Result<Vec<Host>, String> {
+        let mut chain = Vec::new();
+        let mut cur = self.host(id).ok_or("The host no longer exists.")?.jump.clone();
+        while let Some(j) = cur {
+            if j == id || chain.iter().any(|h: &Host| h.id == j) {
+                return Err("The jump hosts form a loop. Check the Jump host setting.".into());
+            }
+            if chain.len() >= 4 {
+                return Err("More than four jump hosts in a row are not supported.".into());
+            }
+            let h = self.host(&j).ok_or("The jump host was deleted. Edit the host and choose another one.")?;
+            cur = h.jump.clone();
+            chain.push(h.clone());
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    /// Terminal colour scheme name, see `term::schemes`.
+    pub scheme: String,
+    /// "auto" follows the app theme.
+    pub font: String,
+    pub font_size: f32,
+    pub copy_on_select: bool,
+    /// Right click pastes (like PuTTY) instead of opening a menu.
+    pub right_click_paste: bool,
+    pub scrollback: usize,
+    pub confirm_close: bool,
+    pub cursor_blink: bool,
+    /// Lock the vault after this many idle minutes (master password only; 0 = never).
+    pub auto_lock_minutes: u32,
+    /// Hide addresses and user names in the host list (for screen sharing).
+    pub privacy: bool,
+    pub side_panel: bool,
+    pub welcomed: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            theme: ThemeChoice::Dark,
+            scheme: "auto".into(),
+            font: "Cascadia Mono".into(),
+            font_size: 14.0,
+            copy_on_select: false,
+            right_click_paste: false,
+            scrollback: 10_000,
+            confirm_close: true,
+            cursor_blink: true,
+            auto_lock_minutes: 0,
+            privacy: false,
+            side_panel: true,
+            welcomed: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &std::path::Path) -> Settings {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        crate::paths::write_atomic(path, &json).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jump_chain_detects_loops() {
+        let mut s = Store::default();
+        let a = Host { id: "a".into(), jump: Some("b".into()), ..Default::default() };
+        let b = Host { id: "b".into(), jump: Some("c".into()), ..Default::default() };
+        let c = Host { id: "c".into(), ..Default::default() };
+        s.hosts = vec![a, b, c];
+        let chain = s.jump_chain("a").unwrap();
+        assert_eq!(chain.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["c", "b"]);
+        s.host_mut("c").unwrap().jump = Some("a".into());
+        assert!(s.jump_chain("a").is_err());
+    }
+
+    #[test]
+    fn search_matches_tags_and_words() {
+        let h = Host { name: "Web 1".into(), address: "10.0.0.5".into(), tags: vec!["prod".into()], ..Default::default() };
+        assert!(h.matches("web prod"));
+        assert!(!h.matches("web staging"));
+    }
+
+    #[test]
+    fn removing_host_clears_references() {
+        let mut s = Store::default();
+        s.hosts.push(Host { id: "j".into(), ..Default::default() });
+        s.hosts.push(Host { id: "x".into(), jump: Some("j".into()), ..Default::default() });
+        s.forwards.push(Forward { host_id: "j".into(), ..Default::default() });
+        s.remove_host("j");
+        assert!(s.forwards.is_empty());
+        assert_eq!(s.host("x").unwrap().jump, None);
+    }
+}
