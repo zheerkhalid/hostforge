@@ -117,7 +117,7 @@ pub fn parse_ssh_config(text: &str, home: Option<&std::path::Path>) -> Vec<Impor
         let identity_file = cfg.get("identityfile").map(|p| expand_home(p, home));
         if identity_file.is_some() {
             host.auth = AuthMethod::Key;
-        } else if cfg.get("identityagent").is_some() || cfg.get("forwardagent").is_some_and(|v| v == "yes") {
+        } else if cfg.contains_key("identityagent") || cfg.get("forwardagent").is_some_and(|v| v == "yes") {
             host.auth = AuthMethod::Agent;
         }
         let jump = cfg.get("proxyjump").filter(|v| !v.eq_ignore_ascii_case("none")).map(|v| v.split(',').next().unwrap_or("").trim().to_string());

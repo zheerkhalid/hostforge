@@ -250,7 +250,7 @@ fn changed_host_key_is_never_accepted_automatically() {
     known.lock().unwrap().add("127.0.0.1", srv.port, old.public_key(), false).unwrap();
 
     let (res, prompts, _) = connect_with(vec![pw_target(srv.port, Some(PASSWORD))], known.clone(), PASSWORD);
-    let err = res.err().expect("must not connect");
+    let err = res.expect_err("must not connect");
     assert!(err.contains("CHANGED"), "{err}");
     match &prompts[..] {
         [Prompt::HostKey { changed: Some(stored), fingerprint, .. }] => {
