@@ -50,26 +50,20 @@ pub fn store() -> Store {
 
 pub fn vault() -> VaultData {
     let mut v = VaultData::default();
+    let key = |id: &str, name: &str, public: &str, algorithm: &str, fingerprint: &str, encrypted: bool, created: i64| {
+        let mut k = KeyEntry::default();
+        k.id = id.into();
+        k.name = name.into();
+        k.public = public.into();
+        k.algorithm = algorithm.into();
+        k.fingerprint = fingerprint.into();
+        k.encrypted = encrypted;
+        k.created = created;
+        k
+    };
     v.keys = vec![
-        KeyEntry {
-            id: "k1".into(),
-            name: "laptop-ed25519".into(),
-            public: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHdlbW9rZXlfZm9yX3NjcmVlbnNob3RzX29ubHlfX18 laptop".into(),
-            algorithm: "ssh-ed25519".into(),
-            fingerprint: "SHA256:q3vZ0Yt1xD3moKeyFingerPrintOnlyForDemo00aBc".into(),
-            created: 1_765_000_000,
-            ..Default::default()
-        },
-        KeyEntry {
-            id: "k2".into(),
-            name: "ci-deploy-rsa".into(),
-            public: "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDdemo ci".into(),
-            algorithm: "ssh-rsa".into(),
-            fingerprint: "SHA256:Lm8demoRsaFingerprintForScreenshots0000xYz12".into(),
-            encrypted: true,
-            created: 1_764_000_000,
-            ..Default::default()
-        },
+        key("k1", "laptop-ed25519", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHdlbW9rZXlfZm9yX3NjcmVlbnNob3RzX29ubHlfX18 laptop", "ssh-ed25519", "SHA256:q3vZ0Yt1xD3moKeyFingerPrintOnlyForDemo00aBc", false, 1_765_000_000),
+        key("k2", "ci-deploy-rsa", "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQDdemo ci", "ssh-rsa", "SHA256:Lm8demoRsaFingerprintForScreenshots0000xYz12", true, 1_764_000_000),
     ];
     for cmd in ["sudo systemctl status nginx", "df -h", "docker ps", "tail -f /var/log/nginx/access.log", "git pull --rebase", "sudo systemctl reload nginx", "htop", "journalctl -u app -n 100"] {
         v.record("web1", cmd);

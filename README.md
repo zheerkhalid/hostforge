@@ -59,7 +59,7 @@ Save your servers once with their passwords or keys, open each one in a tab with
 ### ⌨️ Terminal
 - A real xterm-style terminal: 256 and true colours, bold and underline, the alternate screen, mouse reporting, bracketed paste and resizing. **vim, htop** and **nano** work
 - Scrollback with the wheel or Shift+PgUp, selection by drag, double-click word, triple-click line
-- Ctrl+C copies when text is selected and interrupts otherwise; Ctrl+V pastes. Multi-line pastes ask first
+- Ctrl+C copies when text is selected and interrupts otherwise; Ctrl+V pastes. Pastes that would run a command (a line break) or act as keys ask first
 - Copy on select and right-click paste (both optional)
 - Wide characters and Arabic or Kurdish text keep the grid straight
 - Your choice of font and size, four colour schemes, light and dark
@@ -155,7 +155,7 @@ All screenshots are from `--demo` mode: the servers, addresses and keys are inve
 | File | What it is |
 |---|---|
 | [`HostForge-Setup.exe`](https://github.com/zheerkhalid/hostforge/releases/latest/download/HostForge-Setup.exe) | Installer for the current user. No administrator rights needed |
-| [`HostForge-1.0.0-portable-x64.zip`](https://github.com/zheerkhalid/hostforge/releases/latest) | Portable: unzip anywhere. Hosts, keychain and settings stay in the `data` folder next to the EXE |
+| [`HostForge-1.0.1-portable-x64.zip`](https://github.com/zheerkhalid/hostforge/releases/latest) | Portable: unzip anywhere. Hosts, keychain and settings stay in the `data` folder next to the EXE |
 | [`HostForge.exe`](https://github.com/zheerkhalid/hostforge/releases/latest/download/HostForge.exe) | The program on its own; data goes to `%APPDATA%\HostForge` |
 
 Windows 10 or 11, 64-bit. One EXE, nothing else to install.

@@ -21,6 +21,8 @@ pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub cancel: AtomicBool,
+    /// Items inside a downloaded folder that were skipped: unsafe names and links.
+    pub skipped: AtomicU64,
 }
 
 impl Progress {
@@ -57,9 +59,32 @@ pub fn parent(path: &str) -> String {
     }
 }
 
-/// Rejects names that would escape the folder (from a hostile server listing or a typo).
+/// Rejects names that would escape the folder, or that Windows would turn into
+/// another name, from a hostile server listing or a typo: `..`, separators,
+/// drive and stream colons, characters Windows forbids, control characters,
+/// trailing dots or spaces (Windows drops them, so `a. ` would overwrite `a`
+/// and `.. ` would mean the folder itself), and device names such as `CON` or `nul.txt`.
 pub fn safe_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0']) && !name.contains(':')
+    if name.is_empty() || name == "." || name == ".." || name.len() > 255 {
+        return false;
+    }
+    if name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
+        return false;
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(&stem[3..], "¹" | "²" | "³"));
+    !reserved
+}
+
+/// The local path a download of `remote` into `local_dir` writes (for the overwrite question).
+pub fn download_target(remote: &str, local_dir: &Path) -> Option<PathBuf> {
+    let name = remote.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    safe_name(name).then(|| local_dir.join(name))
 }
 
 pub async fn list(s: &SftpSession, path: &str) -> Result<Vec<Entry>, String> {
@@ -197,19 +222,30 @@ async fn download_inner(s: &SftpSession, remote: &str, local_dir: &Path, pr: &Pr
         return Err(format!("Skipped an unsafe file name: {name:?}"));
     }
     let target = local_dir.join(&name);
-    let m = s.symlink_metadata(remote).await.map_err(|e| format!("{remote}: {e}"))?;
+    let mut m = s.symlink_metadata(remote).await.map_err(|e| format!("{remote}: {e}"))?;
+    if m.is_symlink() && depth == 0 {
+        // The link the user picked: download what it points to. Links found
+        // inside folders are skipped (they could loop or point anywhere).
+        m = s.metadata(remote).await.map_err(|e| format!("{remote}: the link's target cannot be read ({e})"))?;
+    }
     if m.is_dir() {
         if depth > 32 {
             return Err("Folders nested deeper than 32 levels are not downloaded.".into());
         }
+        if std::fs::symlink_metadata(&target).is_ok_and(|t| !t.is_dir()) {
+            return Err(format!("{} exists and is not a folder.", target.display()));
+        }
         std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
         for e in list(s, remote).await? {
-            if e.is_link {
+            if e.is_link || !safe_name(&e.name) {
+                pr.skipped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             Box::pin(download_inner(s, &join(remote, &e.name), &target, pr, depth + 1)).await?;
         }
-    } else if !m.is_symlink() {
+    } else if m.is_symlink() {
+        pr.skipped.fetch_add(1, Ordering::Relaxed);
+    } else {
         download_file(s, remote, &target, pr).await?;
     }
     Ok(target)
@@ -276,6 +312,15 @@ mod tests {
         assert!(!safe_name("a/b"));
         assert!(!safe_name("C:x"));
         assert!(safe_name("report 2026.pdf"));
+        for bad in ["..\\x", "a\\b", "/etc/passwd", "C:\\Windows", "file.txt:stream", "a. ", "a.", ".. ", "...", "x ", "CON", "con.txt", "NUL", "nul.tar.gz", "COM1", "lpt9.log", "COM¹", "a\nb", "a\u{1b}b", "a|b", "a?b", "a*b", "a<b", "a\"b"] {
+            assert!(!safe_name(bad), "{bad:?} must be refused");
+        }
+        for good in [".env", ".bashrc", "console.log", "COM10", "a.b", "日本語.txt", "file name.tar.gz"] {
+            assert!(safe_name(good), "{good:?} must be allowed");
+        }
+        assert_eq!(download_target("/srv/a/report.pdf", Path::new("C:/dl")), Some(Path::new("C:/dl").join("report.pdf")));
+        assert_eq!(download_target("/srv/..", Path::new("C:/dl")), None);
+        assert_eq!(download_target("/srv/x/../..\\evil", Path::new("C:/dl")), None);
         assert_eq!(perms_string(0o100644), "-rw-r--r--");
         assert_eq!(human_size(1536), "1.5 KB");
     }

@@ -398,7 +398,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                 changed |= ui.checkbox(&mut app.settings.cursor_blink, "").changed();
             });
             widgets::setting_row(ui, "Scrollback", "Lines kept above the screen in each tab (new tabs).", |ui| {
-                changed |= ui.add(egui::DragValue::new(&mut app.settings.scrollback).range(500..=200_000).speed(100.0).suffix(" lines")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut app.settings.scrollback).range(500..=crate::term::MAX_SCROLLBACK).speed(100.0).suffix(" lines")).changed();
             });
             widgets::setting_row(ui, "Ask before closing a connected tab", "", |ui| {
                 changed |= ui.checkbox(&mut app.settings.confirm_close, "").changed();

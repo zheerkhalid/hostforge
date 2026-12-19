@@ -202,12 +202,38 @@ fn cell_color(c: vt100::Color, fg: bool, bold: bool, s: &Scheme) -> Color32 {
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     let t = text.replace("\r\n", "\r").replace('\n', "\r");
     if bracketed {
-        // Never let pasted text end bracketed mode early.
-        let t = t.replace("\x1b[201~", "");
+        // Never let pasted text end bracketed mode early: drop every ESC, so no
+        // "end of paste" marker can survive (nor be re-formed after removing one).
+        let t: String = t.chars().filter(|&c| c != '\x1b').collect();
         format!("\x1b[200~{t}\x1b[201~").into_bytes()
     } else {
         t.into_bytes()
     }
+}
+
+/// Paste text for a preview: CR becomes a line break, other control characters `^X`.
+pub fn visible_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.replace("\r\n", "\n").chars() {
+        match c {
+            '\r' | '\n' => out.push('\n'),
+            '\t' => out.push('\t'),
+            c if (c as u32) < 0x20 => {
+                out.push('^');
+                out.push((c as u8 + 0x40) as char);
+            }
+            c if c.is_control() => out.push('�'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether a paste must be confirmed before it is sent. Without bracketed
+/// paste, a line break (CR or LF) runs a command at once, and other control
+/// characters (Ctrl+C, ESC sequences…) act as keys, so such pastes are shown first.
+pub fn paste_needs_confirm(text: &str, bracketed: bool) -> bool {
+    !bracketed && text.chars().any(|c| c.is_control() && c != '\t')
 }
 
 impl TermView {
@@ -390,7 +416,7 @@ impl TermView {
                     }
                 }
                 Event::Paste(text) => {
-                    if text.contains('\n') && !bracketed {
+                    if paste_needs_confirm(text, bracketed) {
                         out.confirm_paste = Some(text.clone());
                     } else {
                         self.tracker.paste(text);
@@ -500,7 +526,7 @@ impl TermView {
                 self.sel = None;
                 out.copied = true;
             } else if let Some(text) = crate::clip::get_text() {
-                if text.contains('\n') && !bracketed {
+                if paste_needs_confirm(&text, bracketed) {
                     out.confirm_paste = Some(text);
                 } else if cfg.live {
                     self.tracker.paste(&text);
@@ -644,9 +670,10 @@ impl TermView {
                 }
                 if ui.add_enabled(cfg.live, egui::Button::new("Paste").shortcut_text("Ctrl+V")).clicked() {
                     if let Some(text) = crate::clip::get_text() {
-                        if text.contains('\n') && !bracketed {
+                        if paste_needs_confirm(&text, bracketed) {
                             out.confirm_paste = Some(text);
                         } else {
+                            self.tracker.paste(&text);
                             out.send.extend(paste_bytes(&text, bracketed));
                         }
                     }
@@ -717,6 +744,22 @@ mod tests {
     #[test]
     fn paste() {
         assert_eq!(paste_bytes("a\nb", false), b"a\rb");
-        assert_eq!(paste_bytes("x\x1b[201~y", true), b"\x1b[200~xy\x1b[201~");
+        assert_eq!(paste_bytes("x\x1b[201~y", true), b"\x1b[200~x[201~y\x1b[201~");
+        // A nested end marker must not be re-formed by removing the inner one.
+        let b = paste_bytes("\x1b[20\x1b[201~1~rm -rf ~\r", true);
+        let inner = &b[6..b.len() - 6];
+        assert!(!inner.contains(&0x1b), "no ESC inside a bracketed paste: {b:?}");
+    }
+
+    #[test]
+    fn pastes_that_would_run_or_act_as_keys_are_confirmed() {
+        assert!(paste_needs_confirm("a\nb", false));
+        assert!(paste_needs_confirm("rm -rf /tmp/x\r", false), "a lone CR runs the line too");
+        assert!(paste_needs_confirm("ls\x03", false));
+        assert!(paste_needs_confirm("\x1b[201~", false));
+        assert!(!paste_needs_confirm("git status", false));
+        assert!(!paste_needs_confirm("a\tb", false));
+        assert!(!paste_needs_confirm("a\nb", true), "bracketed paste does not run lines");
+        assert_eq!(visible_controls("a\rb\x03\x1b[A"), "a\nb^C^[[A");
     }
 }

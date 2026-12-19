@@ -96,9 +96,15 @@ impl LineTracker {
         if screen.alternate_screen() || term.scroll_offset() > 0 {
             return None;
         }
-        let (row, _) = screen.cursor_position();
+        let (row, col) = screen.cursor_position();
+        // The logical line up to the cursor, including rows it wrapped from.
+        let mut start = row;
+        while start > 0 && screen.row_wrapped(start - 1) {
+            start -= 1;
+        }
+        let before = screen.contents_between(start, 0, row, col);
         let line = term.row_text(row);
-        if looks_secret(&line) {
+        if looks_secret(&line) || (start != row && looks_secret(&term.row_text(start))) {
             return None;
         }
         let typed = buf.trim();
@@ -106,13 +112,15 @@ impl LineTracker {
             if typed.is_empty() {
                 return None;
             }
-            // Not echoed: a hidden prompt (password).
-            if !line.contains(typed) {
+            // Echoed input sits right before the cursor. Anything else was not
+            // echoed (a hidden prompt: password, `read -s`) and is never kept,
+            // even if the same text happens to appear elsewhere on the line.
+            if !before.trim_end().ends_with(typed) {
                 return None;
             }
             return Some(typed.to_string());
         }
-        after_prompt(&line)
+        after_prompt(&before)
     }
 }
 
@@ -152,6 +160,29 @@ mod tests {
         let t = term_with("Verification code: 123456");
         l.text("123456");
         assert_eq!(l.enter(&t), None);
+    }
+
+    #[test]
+    fn hidden_input_that_matches_prompt_text_not_recorded() {
+        // `read -s` style prompt without a password keyword; the secret happens
+        // to be a word of the prompt, but it was not echoed.
+        let t = term_with("Enter the vault key for staging: ");
+        let mut l = LineTracker::default();
+        l.text("staging");
+        assert_eq!(l.enter(&t), None);
+        // Bracketed / plain paste of a secret at a hidden prompt.
+        let t = term_with("Secret for deploy (hidden): ");
+        l.paste("deploy");
+        assert_eq!(l.enter(&t), None);
+    }
+
+    #[test]
+    fn wrapped_long_command_recorded() {
+        let mut t = Term::new(5, 20, 0);
+        t.feed(b"me@h:~$ echo 0123456789abcdefghij");
+        let mut l = LineTracker::default();
+        l.text("echo 0123456789abcdefghij");
+        assert_eq!(l.enter(&t).as_deref(), Some("echo 0123456789abcdefghij"));
     }
 
     #[test]

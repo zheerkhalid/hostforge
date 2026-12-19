@@ -21,20 +21,41 @@ const MODE_MASTER: u8 = 2;
 pub const HISTORY_LIMIT: usize = 2000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+// Field-level defaults: the type wipes itself on Drop, so serde cannot
+// take fields out of a whole default value.
 pub struct KeyEntry {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
     /// OpenSSH (or PEM / PuTTY) text of the private key, possibly passphrase-protected.
+    #[serde(default)]
     pub private: String,
     /// `ssh-ed25519 AAAA... comment`
+    #[serde(default)]
     pub public: String,
+    #[serde(default)]
     pub algorithm: String,
+    #[serde(default)]
     pub fingerprint: String,
     /// Remembered passphrase, if the user chose to save it.
+    #[serde(default)]
     pub passphrase: Option<String>,
+    #[serde(default)]
     pub encrypted: bool,
+    #[serde(default)]
     pub created: i64,
+}
+
+/// Copies of a key are handed to connections; each copy wipes its secret
+/// text and remembered passphrase when it is dropped.
+impl Drop for KeyEntry {
+    fn drop(&mut self) {
+        self.private.zeroize();
+        if let Some(p) = &mut self.passphrase {
+            p.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -54,14 +75,26 @@ pub struct Snippet {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+// Field-level defaults: the type wipes itself on Drop, so serde cannot
+// take fields out of a whole default value.
 pub struct VaultData {
     /// Host id → password.
+    #[serde(default)]
     pub passwords: BTreeMap<String, String>,
+    #[serde(default)]
     pub keys: Vec<KeyEntry>,
     /// Host id → commands, newest last.
+    #[serde(default)]
     pub history: BTreeMap<String, Vec<HistoryEntry>>,
+    #[serde(default)]
     pub snippets: Vec<Snippet>,
+}
+
+/// Copies (a backup being written, a backup being restored) wipe themselves too.
+impl Drop for VaultData {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 impl VaultData {

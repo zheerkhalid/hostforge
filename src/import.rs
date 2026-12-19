@@ -232,6 +232,15 @@ pub fn read_putty_registry() -> Result<Vec<(String, HashMap<String, RegValue>)>,
     Err("PuTTY sessions are only on Windows".into())
 }
 
+/// Whether a key file named by an imported config may be opened: only paths on
+/// this PC. A network path (`\\\\server\\share\\key`, `//server/key`) or a
+/// device path would make Windows contact that server (and offer it the
+/// user's sign-in hash) just by reading the file.
+pub fn is_local_key_path(p: &std::path::Path) -> bool {
+    let s = p.to_string_lossy();
+    !(s.starts_with("\\\\") || s.starts_with("//") || s.starts_with("\\/") || s.starts_with("/\\"))
+}
+
 /// Parses `user@host:port` (a ProxyJump that is not an alias).
 pub fn parse_destination(s: &str) -> (String, String, u16) {
     let (user, rest) = match s.rsplit_once('@') {
@@ -306,6 +315,16 @@ Host *
         assert_eq!(app.host.username, "ops");
         assert_eq!(app.host.address, "app.internal");
         assert_eq!(app.jump.as_deref(), Some("admin@bastion.example.test:2200"));
+    }
+
+    #[test]
+    fn network_key_paths_are_not_opened() {
+        use std::path::Path;
+        assert!(is_local_key_path(Path::new("C:\\Users\\me\\.ssh\\id_ed25519")));
+        assert!(is_local_key_path(Path::new("keys/id_rsa")));
+        for p in ["\\\\attacker.example\\share\\key", "//attacker.example/share/key", "\\\\?\\UNC\\host\\k", "\\\\.\\pipe\\x"] {
+            assert!(!is_local_key_path(Path::new(p)), "{p}");
+        }
     }
 
     #[test]

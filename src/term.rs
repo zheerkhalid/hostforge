@@ -18,8 +18,7 @@ impl vt100::Callbacks for Callbacks {
     }
 
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
-        let t: String = String::from_utf8_lossy(title).chars().filter(|c| !c.is_control()).take(120).collect();
-        self.title = Some(t);
+        self.title = Some(clean_title(title));
     }
 
     fn set_window_icon_name(&mut self, s: &mut vt100::Screen, name: &[u8]) {
@@ -46,6 +45,20 @@ impl vt100::Callbacks for Callbacks {
     }
 }
 
+/// A remote window title made safe to show: no control characters and no
+/// bidirectional overrides (which could make a title read differently from
+/// the text it holds), at most 120 characters.
+pub fn clean_title(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).take(120).collect()
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Most scrollback lines a tab may keep (each line costs about 32 bytes per column).
+pub const MAX_SCROLLBACK: usize = 50_000;
+
 pub struct Term {
     pub parser: vt100::Parser<Callbacks>,
     /// Bumped on every change, so the UI knows when to redraw.
@@ -58,7 +71,7 @@ fn nz(v: u16) -> NonZeroU16 {
 
 impl Term {
     pub fn new(rows: u16, cols: u16, scrollback: usize) -> Term {
-        Term { parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), scrollback, Callbacks::default()), generation: 0 }
+        Term { parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), scrollback.min(MAX_SCROLLBACK), Callbacks::default()), generation: 0 }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -144,6 +157,27 @@ mod tests {
         t.feed(b"\x1b]0;my title\x07\x07");
         assert_eq!(t.take_title().as_deref(), Some("my title"));
         assert!(t.take_bell());
+    }
+
+    #[test]
+    fn hostile_sequences_are_harmless() {
+        let mut t = Term::new(24, 80, 0);
+        // OSC 52 clipboard write and read, a bidi-override title, a resize request, ENQ.
+        t.feed(b"\x1b]52;c;ZXZpbA==\x07\x1b]52;c;?\x07\x1b[8;200;400t\x05");
+        t.feed("\x1b]0;safe\u{202e}txt.exe\u{2066}\x07".as_bytes());
+        assert_eq!(t.take_title().as_deref(), Some("safetxt.exe"));
+        assert!(t.take_responses().is_empty(), "nothing is sent back for clipboard, resize or ENQ");
+        assert_eq!(t.size(), (24, 80), "the server cannot resize the window");
+    }
+
+    #[test]
+    fn scrollback_is_capped() {
+        let mut t = Term::new(2, 10, usize::MAX);
+        for i in 0..(MAX_SCROLLBACK + 100) {
+            t.feed(format!("{i}\r\n").as_bytes());
+        }
+        t.scroll_to(usize::MAX);
+        assert_eq!(t.scroll_offset(), MAX_SCROLLBACK);
     }
 
     #[test]

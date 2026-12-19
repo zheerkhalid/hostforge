@@ -152,14 +152,18 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let notify: Notify = Arc::new(move || ctx.request_repaint());
         let hwnd = window_handle(cc);
+        let mut startup_toasts: Vec<String> = Vec::new();
         let (mut store, mut settings, vault, known, load_error) = if options.demo {
             let mut v = Vault::in_memory();
             v.data = demo::vault();
             (demo::store(), Settings { welcomed: true, ..Default::default() }, Some(v), KnownHosts::in_memory(), None)
         } else {
             let settings = Settings::load(&crate::paths::settings_file());
-            let store = Store::load(&crate::paths::hosts_file());
+            let (store, store_error) = Store::load_checked(&crate::paths::hosts_file());
             let known = KnownHosts::load(&crate::paths::known_hosts_file());
+            if let Some(e) = store_error {
+                startup_toasts.push(e);
+            }
             match Vault::open(&crate::paths::vault_file()) {
                 Ok(Opened::Ready(v)) => (store, settings, Some(v), known, None),
                 Ok(Opened::NeedsPassword) => (store, settings, None, known, None),
@@ -207,6 +211,9 @@ impl App {
             pending_view: options.view.clone(),
             demo_monitor: None,
         };
+        for t in startup_toasts {
+            app.toasts.push(Toast { text: t, error: true, until: f64::MAX });
+        }
         if !app.demo && !app.settings.welcomed && app.store.hosts.is_empty() && app.vault.is_some() {
             app.dialog = Some(Dialog::Welcome);
         }
@@ -422,8 +429,10 @@ impl App {
         self.focus_terminal = true;
     }
 
+    /// Whether commands typed in a tab are recorded: only for saved hosts with
+    /// history turned on (the same rule as typed commands), never in the demo.
     fn settings_record_for(&self, tab: usize) -> bool {
-        self.tabs.get(tab).and_then(|t| t.focused()).map(|p| self.store.host(&p.host.id).map(|h| h.history).unwrap_or(p.host.history)).unwrap_or(false)
+        !self.demo && self.tabs.get(tab).and_then(|t| t.focused()).is_some_and(|p| self.store.host(&p.host.id).is_some_and(|h| h.history))
     }
 
     // ---- Events from sessions --------------------------------------------
@@ -595,6 +604,11 @@ impl App {
         if let Some(mut v) = self.vault.take() {
             v.data.wipe();
         }
+        // Open dialogs and editors can hold secrets (a password being typed, a
+        // key being imported, a snippet body): close them with the keychain.
+        self.dialog = None;
+        self.editor = None;
+        self.snippets = Default::default();
         self.unlock_input = Zeroizing::new(String::new());
         self.unlock_error = None;
     }
@@ -913,15 +927,19 @@ impl App {
     }
 
     fn auto_lock(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| !i.events.is_empty()) {
-            self.last_input = Instant::now();
-        }
         let minutes = self.settings.auto_lock_minutes;
-        if minutes > 0 && self.vault.as_ref().is_some_and(|v| v.has_master_password()) && self.last_input.elapsed().as_secs() > minutes as u64 * 60 {
+        // Check the idle time BEFORE counting this frame's input: after the
+        // window was minimized or in the background (no frames, or no input),
+        // the first event on return (focus, mouse move) must not reset the
+        // timer before the lock happens.
+        if idle_expired(self.last_input.elapsed(), minutes) && self.vault.as_ref().is_some_and(|v| v.has_master_password()) {
             self.lock();
         }
+        if ctx.input(|i| i.events.iter().any(is_user_input)) {
+            self.last_input = Instant::now();
+        }
         if minutes > 0 {
-            ctx.request_repaint_after(std::time::Duration::from_secs(30));
+            ctx.request_repaint_after(std::time::Duration::from_secs(15));
         }
     }
 
@@ -989,6 +1007,19 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+}
+
+/// Auto-lock: `minutes` of no input have passed (0 turns auto-lock off).
+pub fn idle_expired(idle: std::time::Duration, minutes: u32) -> bool {
+    minutes > 0 && idle.as_secs() >= minutes as u64 * 60
+}
+
+/// Input that comes from the person at the keyboard (not focus or window changes).
+fn is_user_input(e: &egui::Event) -> bool {
+    matches!(
+        e,
+        egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Ime(_) | egui::Event::Touch { .. }
+    )
 }
 
 fn window_handle(cc: &eframe::CreationContext) -> Option<isize> {
@@ -1143,5 +1174,20 @@ impl eframe::App for App {
             }
         }
         self.save_settings();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn auto_lock_timing_and_what_counts_as_input() {
+        assert!(!idle_expired(Duration::from_secs(10_000), 0), "0 turns it off");
+        assert!(!idle_expired(Duration::from_secs(299), 5));
+        assert!(idle_expired(Duration::from_secs(300), 5));
+        assert!(is_user_input(&egui::Event::Text("a".into())));
+        assert!(!is_user_input(&egui::Event::WindowFocused(true)), "returning to the window is not activity");
     }
 }

@@ -52,7 +52,8 @@ pub fn prompts(app: &mut App, ctx: &egui::Context) {
         Prompt::HostKey { host, port, algorithm, fingerprint, changed: None } => {
             widgets::modal(ctx, "prompt", 520.0, |ui| {
                 widgets::modal_title(ui, "Trust this server?");
-                widgets::para(ui, &format!("This is the first connection to {label} ({host}:{port}). Make sure this is the server's real key. On the server, `ssh-keygen -lf /etc/ssh/ssh_host_{}_key.pub` shows the same fingerprint.", algorithm.trim_start_matches("ssh-").split('-').next().unwrap_or("ed25519")));
+                let opening = if label.is_empty() { String::new() } else { format!(" (while opening {label})") };
+                widgets::para(ui, &format!("This is the first connection to the server {host}:{port}{opening}. Make sure this is that server's real key. On the server, `ssh-keygen -lf /etc/ssh/ssh_host_{}_key.pub` shows the same fingerprint.", algorithm.trim_start_matches("ssh-").split('-').next().unwrap_or("ed25519")));
                 ui.add_space(6.0);
                 ui.label(RichText::new(&algorithm).color(p.muted));
                 widgets::mono(ui, &fingerprint);
@@ -77,7 +78,7 @@ pub fn prompts(app: &mut App, ctx: &egui::Context) {
                     ui.label(RichText::new("Someone could be intercepting this connection (a man-in-the-middle attack), or the server was reinstalled. HostForge has not connected.").color(egui::Color32::WHITE));
                 });
                 ui.add_space(8.0);
-                widgets::para(ui, &format!("{label} ({host}:{port})"));
+                widgets::para(ui, &if label.is_empty() { format!("Server {host}:{port}") } else { format!("Server {host}:{port} (while opening {label})") });
                 ui.label(RichText::new("Trusted key until now:").color(p.muted));
                 for (alg, fp) in &stored {
                     widgets::mono(ui, &format!("{alg}\n{fp}"));
@@ -270,11 +271,12 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
             keep &= !esc;
         }
         Dialog::ConfirmPaste { tab, pane, text } => {
-            let lines = text.lines().count();
+            let lines = text.split(['\r', '\n']).filter(|l| !l.is_empty()).count().max(1);
             let esc = widgets::modal(ctx, "paste", 520.0, |ui| {
-                widgets::modal_title(ui, &format!("Paste {lines} lines?"));
-                widgets::para(ui, "Each line runs as a command as soon as it arrives.");
-                let preview: String = text.lines().take(8).collect::<Vec<_>>().join("\n");
+                widgets::modal_title(ui, &format!("Paste {lines} line(s)?"));
+                widgets::para(ui, "Each line runs as a command as soon as it arrives. Control characters are shown as ^X.");
+                let shown = super::terminal::visible_controls(text);
+                let preview: String = shown.lines().take(8).collect::<Vec<_>>().join("\n");
                 widgets::mono(ui, &preview);
                 let (ok, cancel) = buttons(ui, "Paste and run", true, false);
                 if ok {
@@ -554,7 +556,11 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                                 if let Some(path) = rfd::FileDialog::new().set_file_name(entry.name.clone()).save_file() {
                                     match std::fs::write(&path, text.as_bytes()) {
                                         Ok(()) => {
-                                            let _ = std::fs::write(path.with_extension("pub"), format!("{}\n", entry.public));
+                                            // `<file>.pub` next to it (never with_extension, which could
+                                            // replace another file such as `deploy.pub` for `deploy.key`).
+                                            let mut pub_path = path.as_os_str().to_owned();
+                                            pub_path.push(".pub");
+                                            let _ = std::fs::write(PathBuf::from(pub_path), format!("{}\n", entry.public));
                                             app.toast(ctx, "Key exported", false);
                                             keep = false;
                                         }
@@ -755,8 +761,14 @@ fn apply_import(app: &mut App, items: &[Imported], checked: &[bool]) -> String {
         }
         let mut h = it.host.clone();
         h.id = crate::model::new_id();
-        if let Some(path) = &it.identity_file {
-            match std::fs::read_to_string(path) {
+        if let Some(path) = it.identity_file.as_ref().filter(|p| {
+            let local = crate::import::is_local_key_path(p);
+            if !local {
+                skipped_keys.push(p.display().to_string());
+            }
+            local
+        }) {
+            match std::fs::read_to_string(path).map(Zeroizing::new) {
                 Ok(text) => {
                     let name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "imported".into());
                     match keys::import(&text, &name, None) {

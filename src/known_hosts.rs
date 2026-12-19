@@ -45,6 +45,17 @@ pub fn algorithm(key: &PublicKey) -> String {
     key.algorithm().as_str().to_string()
 }
 
+/// A host name or IP address that can be stored unambiguously: no spaces,
+/// commas, brackets, wildcards or other characters that mean something in a
+/// `known_hosts` line (so a stored entry can never be read back as a different
+/// host or port), and no control characters.
+pub fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && !host.starts_with(['@', '|', '#', '-'])
+        && !host.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '[' | ']' | '*' | '?' | '!' | '#' | '/' | '\\' | '"' | '\''))
+}
+
 fn host_pattern(host: &str, port: u16) -> String {
     if port == 22 {
         host.to_lowercase()
@@ -80,6 +91,10 @@ impl KnownHosts {
 
     pub fn check(&self, host: &str, port: u16, key: &PublicKey) -> Status {
         let host = host.to_lowercase();
+        if !valid_host(&host) {
+            // Never matches a stored entry; `add` refuses it too.
+            return Status::Unknown;
+        }
         let mine: Vec<&Entry> = self.entries.iter().filter(|e| e.host == host && e.port == port).collect();
         if mine.is_empty() {
             return Status::Unknown;
@@ -95,6 +110,9 @@ impl KnownHosts {
     /// the user explicitly confirmed a changed key).
     pub fn add(&mut self, host: &str, port: u16, key: &PublicKey, replace: bool) -> Result<(), String> {
         let host = host.to_lowercase();
+        if !valid_host(&host) {
+            return Err(format!("{host:?} is not a valid host name to trust."));
+        }
         if replace {
             self.entries.retain(|e| !(e.host == host && e.port == port));
         }
@@ -138,7 +156,7 @@ pub fn parse(text: &str) -> Vec<Entry> {
         let (Some(hosts), Some(alg), Some(b64)) = (parts.next(), parts.next(), parts.next()) else { continue };
         let comment = parts.next().unwrap_or("").trim().to_string();
         for p in hosts.split(',') {
-            if let Some((host, port)) = parse_pattern(p) {
+            if let Some((host, port)) = parse_pattern(p).filter(|(h, _)| valid_host(h)) {
                 out.push(Entry { host: host.to_lowercase(), port, algorithm: alg.into(), base64: b64.into(), comment: comment.clone() });
             }
         }
@@ -187,6 +205,29 @@ mod tests {
         kh.add("example.test", 2222, &k2, true).unwrap();
         assert_eq!(kh.check("example.test", 2222, &k2), Status::Trusted);
         assert_eq!(kh.check("example.test", 2222, &k1), Status::Changed { stored: vec![(algorithm(&k2), fingerprint(&k2))] });
+    }
+
+    #[test]
+    fn aliases_and_ports_cannot_be_confused() {
+        let mut kh = KnownHosts::in_memory();
+        let k = key();
+        // A name that would turn into two hosts, or into another port, when the file is read back.
+        for bad in ["evil.test,bank.test", "[bank.test]:2222", "bank.test 2222", "*.test", "a\nb", "", "@cert-authority"] {
+            assert!(kh.add(bad, 22, &k, false).is_err(), "{bad:?} accepted");
+            assert_eq!(kh.check(bad, 22, &k), Status::Unknown);
+        }
+        assert!(kh.entries.is_empty());
+        // IPv6 literals and ordinary names are fine; the port is part of the identity.
+        kh.add("::1", 2222, &k, false).unwrap();
+        kh.add("Bank.Test", 22, &k, false).unwrap();
+        assert_eq!(kh.check("::1", 2222, &k), Status::Trusted);
+        assert_eq!(kh.check("::1", 22, &k), Status::Unknown);
+        assert_eq!(kh.check("bank.test", 22, &k), Status::Trusted);
+        assert_eq!(kh.check("bank.test", 2222, &k), Status::Unknown);
+        let again = parse(&kh.entries.iter().map(|e| format!("{} {} {}\n", e.pattern(), e.algorithm, e.base64)).collect::<String>());
+        assert_eq!(again, kh.entries.iter().map(|e| Entry { comment: String::new(), ..e.clone() }).collect::<Vec<_>>());
+        // A hand-edited line with a wildcard or marker never matches anything.
+        assert!(parse("*.test ssh-ed25519 AAAA\n@revoked h ssh-ed25519 AAAA\n").is_empty());
     }
 
     #[test]

@@ -11,6 +11,10 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
 pub const HEADER_LEN: usize = 4 + 1 + 12 + 16 + 24;
+/// Largest Argon2 memory cost accepted from a file (1 GiB).
+const MAX_M_KIB: u32 = 1024 * 1024;
+/// Largest Argon2 pass count accepted from a file.
+const MAX_T: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KdfParams {
@@ -80,8 +84,10 @@ pub fn read_header(magic: &[u8; 4], data: &[u8]) -> Result<(KdfParams, [u8; 16])
     }
     let u = |i: usize| u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
     let kdf = KdfParams { m_kib: u(5), t: u(9), p: u(13) };
-    // Refuse absurd parameters (a crafted file could ask for terabytes of memory).
-    if kdf.m_kib > 4 * 1024 * 1024 || kdf.t > 64 || kdf.p == 0 || kdf.p > 64 {
+    // Refuse absurd parameters: a crafted backup could otherwise ask for
+    // gigabytes of memory or minutes of work and hang the window. HostForge
+    // itself writes 64 MiB, 3 passes.
+    if kdf.m_kib > MAX_M_KIB || kdf.t == 0 || kdf.t > MAX_T || kdf.p == 0 || kdf.p > 16 {
         return Err("The file asks for unreasonable key-derivation settings.".into());
     }
     let mut salt = [0u8; 16];
@@ -135,5 +141,13 @@ mod tests {
         let mut sealed = seal_with_password(b"TEST", "pw", b"abc", KdfParams::TEST).unwrap();
         sealed[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_header(b"TEST", &sealed).is_err());
+        // 4 GiB was accepted before 1.0.1; now 1 GiB is the limit.
+        sealed[5..9].copy_from_slice(&(4 * 1024 * 1024u32).to_le_bytes());
+        assert!(read_header(b"TEST", &sealed).is_err());
+        let mut sealed = seal_with_password(b"TEST", "pw", b"abc", KdfParams::TEST).unwrap();
+        sealed[9..13].copy_from_slice(&64u32.to_le_bytes());
+        assert!(read_header(b"TEST", &sealed).is_err());
+        let sealed = seal_with_password(b"TEST", "pw", b"abc", KdfParams::STRONG).unwrap();
+        assert_eq!(read_header(b"TEST", &sealed).unwrap().0, KdfParams::STRONG);
     }
 }

@@ -247,6 +247,9 @@ pub async fn connect(chain: Vec<Target>, known: Arc<Mutex<KnownHosts>>, asker: &
     for target in chain {
         let h = &target.host;
         let label = h.display_name();
+        if !known_hosts::valid_host(&h.address) {
+            return Err(format!("{label}: the address {:?} is not a valid host name or IP address.", h.address));
+        }
         let rejected = Arc::new(Mutex::new(None));
         let rforwards: RemoteForwards = Arc::new(Mutex::new(HashMap::new()));
         let handler = Client { host: h.address.clone(), port: h.port, known: known.clone(), asker: asker.clone(), rejected: rejected.clone(), rforwards: rforwards.clone() };
@@ -461,6 +464,8 @@ pub struct Session {
     input: mpsc::UnboundedSender<Input>,
     pub events: std::sync::mpsc::Receiver<Event>,
     task: tokio::task::JoinHandle<()>,
+    /// Set once the shell is open (from then on Close ends it cleanly).
+    shell_open: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -481,6 +486,11 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.input.send(Input::Close);
+        // Still connecting or signing in (perhaps to a server that stalls, or
+        // waiting on a prompt): nothing reads the input yet, so stop the task.
+        if !self.shell_open.load(Ordering::SeqCst) {
+            self.task.abort();
+        }
     }
 }
 
@@ -495,6 +505,8 @@ pub fn start_shell(spec: ShellSpec, known: Arc<Mutex<KnownHosts>>, term: Arc<Mut
     let (itx, mut irx) = mpsc::unbounded_channel::<Input>();
     let asker = Asker::new(etx, notify.clone());
     let t2 = term.clone();
+    let shell_open = Arc::new(AtomicBool::new(false));
+    let open_flag = shell_open.clone();
     let task = runtime().spawn(async move {
         let conn = match connect(spec.chain, known, &asker).await {
             Ok(c) => c,
@@ -511,6 +523,7 @@ pub fn start_shell(spec: ShellSpec, known: Arc<Mutex<KnownHosts>>, term: Arc<Mut
                 return;
             }
         };
+        open_flag.store(true, Ordering::SeqCst);
         asker.send(Event::Connected(conn.clone()));
         if !spec.startup.trim().is_empty() {
             let mut cmd = spec.startup.trim().replace("\r\n", "\r").replace('\n', "\r");
@@ -558,7 +571,7 @@ pub fn start_shell(spec: ShellSpec, known: Arc<Mutex<KnownHosts>>, term: Arc<Mut
         drop(conn);
         asker.send(Event::Closed(reason));
     });
-    Session { term, input: itx, events: erx, task }
+    Session { term, input: itx, events: erx, task, shell_open }
 }
 
 // ---------------------------------------------------------------------------

@@ -107,10 +107,13 @@ fn ssh_round_trip(dir: &std::path::Path) -> Result<(), String> {
     let known = Arc::new(Mutex::new(KnownHosts::in_memory()));
     let (tx, rx) = std::sync::mpsc::channel();
     let asker = ssh::Asker::new(tx, Arc::new(|| {}));
+    // Trust only the key of the server started just above, never "whatever is offered".
+    let expected = crate::known_hosts::fingerprint(&srv.host_key);
     let th = std::thread::spawn(move || {
         while let Ok(ev) = rx.recv_timeout(Duration::from_secs(15)) {
-            if let Event::Prompt(_, reply) = ev {
-                let _ = reply.send(Answer::Yes);
+            if let Event::Prompt(p, reply) = ev {
+                let ok = matches!(&p, ssh::Prompt::HostKey { fingerprint, changed: None, .. } if *fingerprint == expected);
+                let _ = reply.send(if ok { Answer::Yes } else { Answer::No });
             }
         }
     });

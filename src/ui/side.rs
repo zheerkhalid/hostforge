@@ -47,6 +47,10 @@ pub struct SftpPanel {
     rename: Option<(String, String)>,
     new_folder: Option<String>,
     confirm_delete: Option<String>,
+    /// A download that would replace an existing local file or folder: (remote name, local folder, existing path).
+    confirm_download: Option<(String, PathBuf, PathBuf)>,
+    /// Uploads that would replace files on the server, and the names that clash.
+    confirm_upload: Option<(Vec<PathBuf>, Vec<String>)>,
     path_edit: String,
     demo: bool,
 }
@@ -68,6 +72,8 @@ impl SftpPanel {
             rename: None,
             new_folder: None,
             confirm_delete: None,
+            confirm_download: None,
+            confirm_upload: None,
             path_edit: String::new(),
             demo,
         }
@@ -140,10 +146,20 @@ impl SftpPanel {
         });
     }
 
+    /// Uploads into the current folder, asking first if a name is already there.
     pub fn upload(&mut self, files: Vec<PathBuf>, notify: &ssh::Notify) {
-        if self.demo {
+        if self.demo || self.session.is_none() {
             return;
         }
+        let clashes = upload_clashes(&files, &self.entries);
+        if clashes.is_empty() {
+            self.upload_now(files, notify);
+        } else {
+            self.confirm_upload = Some((files, clashes));
+        }
+    }
+
+    fn upload_now(&mut self, files: Vec<PathBuf>, notify: &ssh::Notify) {
         let Some(s) = self.session.clone() else { return };
         for f in files {
             let progress = Arc::new(Progress::default());
@@ -160,7 +176,16 @@ impl SftpPanel {
         }
     }
 
+    /// Downloads into `dest`, asking first if that would replace something there.
     fn download(&mut self, name: &str, dest: PathBuf, notify: &ssh::Notify) {
+        match sftp::download_target(name, &dest) {
+            None => self.error = Some(format!("{name:?} is not a safe file name on Windows, so it was not downloaded.")),
+            Some(target) if std::fs::symlink_metadata(&target).is_ok() => self.confirm_download = Some((name.to_string(), dest, target)),
+            Some(_) => self.download_now(name, dest, notify),
+        }
+    }
+
+    fn download_now(&mut self, name: &str, dest: PathBuf, notify: &ssh::Notify) {
         let Some(s) = self.session.clone() else { return };
         let progress = Arc::new(Progress::default());
         let result = Arc::new(std::sync::Mutex::new(None));
@@ -169,7 +194,8 @@ impl SftpPanel {
         let notify = notify.clone();
         ssh::runtime().spawn(async move {
             let r = sftp::download(&s, &remote, &dest, &progress).await;
-            *result.lock().unwrap() = Some(r.map(|p| format!("Saved to {}", p.display())));
+            let skipped = progress.skipped.load(Ordering::Relaxed);
+            *result.lock().unwrap() = Some(r.map(|p| if skipped > 0 { format!("Saved to {} ({skipped} link(s) or unsafe name(s) skipped)", p.display()) } else { format!("Saved to {}", p.display()) }));
             notify();
         });
     }
@@ -204,6 +230,11 @@ impl SftpPanel {
         }
         toast
     }
+}
+
+/// Names of `files` that already exist in the listed folder.
+fn upload_clashes(files: &[PathBuf], entries: &[Entry]) -> Vec<String> {
+    files.iter().filter_map(|f| f.file_name().map(|n| n.to_string_lossy().to_string())).filter(|n| entries.iter().any(|e| &e.name == n)).collect()
 }
 
 pub fn upload_dropped(app: &mut App, tab: usize, files: Vec<PathBuf>) {
@@ -501,6 +532,38 @@ fn files(app: &mut App, ui: &mut egui::Ui, tab: usize) {
             None => {}
         }
     }
+    if let Some((name, dest, target)) = panel.confirm_download.clone() {
+        ui.label(RichText::new(format!("{} already exists. Replace it?", target.display())).color(p.warn));
+        ui.horizontal(|ui| {
+            if ui.small_button("Replace").clicked() {
+                panel.confirm_download = None;
+                panel.download_now(&name, dest, &notify);
+            }
+            if ui.small_button("Cancel").clicked() {
+                panel.confirm_download = None;
+            }
+        });
+    }
+    if let Some((files, clashes)) = panel.confirm_upload.clone() {
+        let list = if clashes.len() > 3 { format!("{} and {} more", clashes[..3].join(", "), clashes.len() - 3) } else { clashes.join(", ") };
+        ui.label(RichText::new(format!("Already on the server: {list}. Replace?")).color(p.warn));
+        ui.horizontal(|ui| {
+            if ui.small_button("Replace").clicked() {
+                panel.confirm_upload = None;
+                panel.upload_now(files.clone(), &notify);
+            }
+            if ui.small_button("Skip those").clicked() {
+                panel.confirm_upload = None;
+                let rest: Vec<PathBuf> = files.iter().filter(|f| f.file_name().is_none_or(|n| !clashes.contains(&n.to_string_lossy().to_string()))).cloned().collect();
+                if !rest.is_empty() {
+                    panel.upload_now(rest, &notify);
+                }
+            }
+            if ui.small_button("Cancel").clicked() {
+                panel.confirm_upload = None;
+            }
+        });
+    }
     if let Some(name) = panel.confirm_delete.clone() {
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Delete {name}?")).color(p.danger));
@@ -619,5 +682,19 @@ fn files(app: &mut App, ui: &mut egui::Ui, tab: usize) {
     }
     if let Some(t) = toast {
         app.toast(ui.ctx(), t, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_clashes_are_found() {
+        let e = |n: &str| Entry { name: n.into(), is_dir: false, is_link: false, size: 0, mtime: 0, perms: 0 };
+        let entries = vec![e("app.conf"), e("data")];
+        let files = vec![PathBuf::from("C:/x/app.conf"), PathBuf::from("C:/x/new.txt"), PathBuf::from("C:/y/data")];
+        assert_eq!(upload_clashes(&files, &entries), ["app.conf", "data"]);
+        assert!(upload_clashes(&[PathBuf::from("C:/x/new.txt")], &entries).is_empty());
     }
 }

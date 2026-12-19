@@ -20,10 +20,11 @@ fn label_color(c: Option<u8>) -> Option<Color32> {
 /// `user@host:port` typed into the search box, for quick connect.
 fn quick_target(s: &str) -> Option<Host> {
     let s = s.trim();
-    if s.is_empty() || s.contains(' ') || !(s.contains('@') || s.contains('.') || s.contains(':')) {
+    let s = s.strip_prefix("ssh ").map(str::trim).unwrap_or(s);
+    if s.is_empty() || s.contains(char::is_whitespace) || !(s.contains('@') || s.contains('.') || s.contains(':')) {
         return None;
     }
-    let (user, host, port) = crate::import::parse_destination(s.strip_prefix("ssh ").unwrap_or(s));
+    let (user, host, port) = crate::import::parse_destination(s);
     if host.is_empty() {
         return None;
     }

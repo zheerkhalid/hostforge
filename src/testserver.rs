@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 
 pub const USER: &str = "tester";
 pub const PASSWORD: &str = "test-password-123";
+/// Names the hostile listing adds (see [`Config::hostile_names`]).
+pub const HOSTILE_NAMES: [&str; 6] = ["..\\escaped.txt", "..", "C:\\escaped.txt", "a. ", "CON", "sub/../../escaped.txt"];
 pub const PROMPT: &str = "tester@hostforge-test:~$ ";
 
 #[derive(Clone)]
@@ -25,11 +27,14 @@ pub struct Config {
     pub root: PathBuf,
     /// Ask keyboard-interactive instead of accepting plain password auth.
     pub keyboard_interactive_only: bool,
+    /// Folder listings also show file names a hostile server could send
+    /// (`..\\x`, `C:\\x`, `a. `, `CON`…), for the SFTP download tests.
+    pub hostile_names: bool,
 }
 
 impl Config {
     pub fn new(root: PathBuf) -> Config {
-        Config { host_key: PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key"), authorized: vec![], root, keyboard_interactive_only: false }
+        Config { host_key: PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key"), authorized: vec![], root, keyboard_interactive_only: false, hostile_names: false }
     }
 }
 
@@ -253,7 +258,7 @@ impl server::Handler for Conn {
         match (name, channel) {
             ("sftp", Some(channel)) => {
                 let _ = session.channel_success(ch);
-                let sftp = SftpFs { root: self.cfg.root.clone(), handles: HashMap::new(), next: 0 };
+                let sftp = SftpFs { root: self.cfg.root.clone(), handles: HashMap::new(), next: 0, hostile: self.cfg.hostile_names };
                 tokio::spawn(russh_sftp::server::run(channel.into_stream(), sftp));
             }
             _ => {
@@ -320,6 +325,7 @@ struct SftpFs {
     root: PathBuf,
     handles: HashMap<Vec<u8>, Open>,
     next: u64,
+    hostile: bool,
 }
 
 fn ok(id: u32) -> Status {
@@ -436,6 +442,12 @@ impl russh_sftp::server::Handler for SftpFs {
         for e in std::fs::read_dir(&p).map_err(io_code)?.flatten() {
             if let Ok(m) = e.metadata() {
                 files.push(File::new(e.file_name().to_string_lossy().to_string(), attrs_of(&m)));
+            }
+        }
+        if self.hostile {
+            for name in HOSTILE_NAMES {
+                let attrs = FileAttributes { size: Some(4), permissions: Some(0o100644), ..Default::default() };
+                files.push(File::new(name.to_string(), attrs));
             }
         }
         Ok(Handle { id, handle: self.handle(Open::Dir(Some(files))) })

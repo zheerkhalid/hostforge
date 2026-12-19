@@ -430,3 +430,148 @@ fn unreachable_port_gives_a_clear_error() {
     let (res, _, _) = connect_with(vec![pw_target(port, Some("x"))], known, "x");
     assert!(res.unwrap_err().contains("refused the connection"));
 }
+
+#[test]
+fn trust_is_kept_across_reconnects_and_restarts_and_jump_hops_are_checked() {
+    let dir = testserver::temp_dir("e2e-trust");
+    let jump = start_server(Config::new(dir.join("j")));
+    let target = start_server(Config::new(dir.join("t")));
+    let kh_path = dir.join("known_hosts");
+    let known = Arc::new(Mutex::new(KnownHosts::load(&kh_path)));
+    let (res, prompts, _) = connect_with(vec![pw_target(target.port, Some(PASSWORD))], known.clone(), PASSWORD);
+    res.expect("first connection");
+    assert_eq!(prompts.len(), 1, "the first connection asks");
+    // Reconnect / duplicate tab: same list, no question.
+    let (res, prompts, _) = connect_with(vec![pw_target(target.port, Some(PASSWORD))], known.clone(), PASSWORD);
+    res.expect("reconnect");
+    assert!(prompts.is_empty(), "{prompts:?}");
+    // After a restart the list is read back from the file.
+    let reloaded = Arc::new(Mutex::new(KnownHosts::load(&kh_path)));
+    let (res, prompts, _) = connect_with(vec![pw_target(target.port, Some(PASSWORD))], reloaded, PASSWORD);
+    res.expect("after restart");
+    assert!(prompts.is_empty(), "{prompts:?}");
+
+    // Through a jump host, the target's key is still checked against the list:
+    // a different stored key for the target stops the chain after the jump hop.
+    let fresh = Arc::new(Mutex::new(KnownHosts::in_memory()));
+    let other = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    fresh.lock().unwrap().add("127.0.0.1", target.port, other.public_key(), false).unwrap();
+    let (res, prompts, _) = connect_with(vec![pw_target(jump.port, Some(PASSWORD)), pw_target(target.port, Some(PASSWORD))], fresh.clone(), PASSWORD);
+    assert!(res.expect_err("changed key behind the jump host").contains("CHANGED"));
+    match &prompts[..] {
+        [Prompt::HostKey { port: p1, changed: None, .. }, Prompt::HostKey { port: p2, changed: Some(_), fingerprint, .. }] => {
+            assert_eq!((*p1, *p2), (jump.port, target.port));
+            assert_eq!(fingerprint, &hostforge::known_hosts::fingerprint(&target.host_key), "the fingerprint shown is the key offered");
+        }
+        p => panic!("unexpected prompts {p:?}"),
+    }
+    assert!(matches!(fresh.lock().unwrap().check("127.0.0.1", target.port, &target.host_key), hostforge::known_hosts::Status::Changed { .. }));
+    drop((jump, target));
+    testserver::remove_dir(&dir);
+}
+
+#[test]
+fn standalone_forward_with_changed_key_never_listens() {
+    let dir = testserver::temp_dir("e2e-fwd-key");
+    let srv = start_server(Config::new(dir.clone()));
+    let known = Arc::new(Mutex::new(KnownHosts::in_memory()));
+    let other = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+    known.lock().unwrap().add("127.0.0.1", srv.port, other.public_key(), false).unwrap();
+    let port = free_port();
+    let rule = Forward { kind: ForwardKind::Local, bind_addr: "127.0.0.1".into(), bind_port: port, dest_host: "127.0.0.1".into(), dest_port: 9, ..Default::default() };
+    let h = ssh::forward_standalone(vec![pw_target(srv.port, Some(PASSWORD))], rule, known, notify());
+    let t0 = Instant::now();
+    let mut asked = 0;
+    loop {
+        while let Ok(ev) = h.events.as_ref().unwrap().try_recv() {
+            if let Event::Prompt(p, reply) = ev {
+                assert!(matches!(p, Prompt::HostKey { changed: Some(_), .. }), "{p:?}");
+                asked += 1;
+                let _ = reply.send(answer(&p, PASSWORD));
+            }
+        }
+        if let FwdState::Failed(e) = h.state() {
+            assert!(e.contains("CHANGED"), "{e}");
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "no failure: {:?}", h.state());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(asked, 1);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "nothing listens");
+    drop(srv);
+    testserver::remove_dir(&dir);
+}
+
+#[test]
+fn addresses_that_could_confuse_known_hosts_are_refused() {
+    let known = Arc::new(Mutex::new(KnownHosts::in_memory()));
+    for bad in ["evil.test,127.0.0.1", "[127.0.0.1]:22", "127.0.0.1 x"] {
+        let mut t = pw_target(22, Some("x"));
+        t.host.address = bad.into();
+        let (res, prompts, _) = connect_with(vec![t], known.clone(), "x");
+        assert!(res.unwrap_err().contains("not a valid host name"), "{bad}");
+        assert!(prompts.is_empty());
+    }
+}
+
+#[test]
+fn sftp_download_never_writes_outside_the_chosen_folder() {
+    let dir = testserver::temp_dir("e2e-sftp-hostile");
+    let root = dir.join("remote");
+    std::fs::create_dir_all(root.join("pack")).unwrap();
+    std::fs::write(root.join("pack/ok.txt"), "fine").unwrap();
+    let mut cfg = Config::new(root.clone());
+    cfg.hostile_names = true;
+    let srv = start_server(cfg);
+    let known = Arc::new(Mutex::new(KnownHosts::in_memory()));
+    let (res, _, _) = connect_with(vec![pw_target(srv.port, Some(PASSWORD))], known, PASSWORD);
+    let conn = res.unwrap();
+    let dl = dir.join("box").join("dl");
+    std::fs::create_dir_all(&dl).unwrap();
+    ssh::runtime().block_on(async {
+        use hostforge::sftp;
+        let s = conn.sftp().await.unwrap();
+        let names: Vec<String> = sftp::list(&s, "/pack").await.unwrap().into_iter().map(|e| e.name).collect();
+        assert!(names.iter().any(|n| n == "..\\escaped.txt"), "the server really sends hostile names: {names:?}");
+        let pr = sftp::Progress::default();
+        let got = sftp::download(&s, "/pack", &dl, &pr).await.expect("the folder downloads, hostile names skipped");
+        assert_eq!(got, dl.join("pack"));
+        assert_eq!(std::fs::read_to_string(dl.join("pack/ok.txt")).unwrap(), "fine");
+        let inside: Vec<String> = std::fs::read_dir(dl.join("pack")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(inside, ["ok.txt"]);
+        // "..", which the listing drops, is not counted; the other five are.
+        assert_eq!(pr.skipped.load(std::sync::atomic::Ordering::Relaxed), (testserver::HOSTILE_NAMES.len() - 1) as u64);
+        // A hostile name asked for directly is refused, not written.
+        assert!(sftp::download(&s, "/pack/..\\escaped.txt", &dl, &sftp::Progress::default()).await.is_err());
+    });
+    for p in [dir.join("box").join("escaped.txt"), dir.join("escaped.txt"), dl.join("escaped.txt"), dl.join("a")] {
+        assert!(!p.exists(), "{} was written", p.display());
+    }
+    drop(srv);
+    testserver::remove_dir(&dir);
+}
+
+#[test]
+fn closing_a_tab_that_is_still_connecting_drops_the_connection() {
+    // A "server" that accepts and then says nothing (a stalled network).
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let known = Arc::new(Mutex::new(KnownHosts::in_memory()));
+    let term = Arc::new(Mutex::new(Term::new(24, 80, 100)));
+    let session = ssh::start_shell(ssh::ShellSpec { chain: vec![pw_target(port, Some(PASSWORD))], startup: String::new() }, known, term, notify());
+    let (mut sock, _) = l.accept().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let t0 = Instant::now();
+    drop(session); // the tab is closed
+    sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut buf = [0u8; 256];
+    use std::io::Read;
+    loop {
+        match sock.read(&mut buf) {
+            Ok(0) | Err(_) => break, // closed by the client
+            Ok(_) => continue,       // its SSH banner
+        }
+    }
+    assert!(t0.elapsed() < Duration::from_secs(5), "the connection lingered for {:?}", t0.elapsed());
+}

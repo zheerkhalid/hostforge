@@ -183,7 +183,13 @@ pub struct Store {
 
 impl Store {
     pub fn load(path: &std::path::Path) -> Store {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        Store::load_checked(path).0
+    }
+    /// Loads the hosts. A file that cannot be parsed is renamed to
+    /// `hosts.json.damaged` (and the message says so) instead of being
+    /// overwritten by an empty list at the next save.
+    pub fn load_checked(path: &std::path::Path) -> (Store, Option<String>) {
+        load_or_set_aside(path, "hosts")
     }
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
@@ -241,6 +247,30 @@ impl Store {
     }
 }
 
+/// Reads a JSON file. A missing file gives the default. A damaged one is
+/// renamed to `<name>.damaged` so the next save cannot destroy it.
+fn load_or_set_aside<T: Default + serde::de::DeserializeOwned>(path: &std::path::Path, what: &str) -> (T, Option<String>) {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return (T::default(), None),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => (v, None),
+        Err(_) => {
+            let mut aside = path.as_os_str().to_owned();
+            aside.push(".damaged");
+            let aside = std::path::PathBuf::from(aside);
+            let moved = std::fs::rename(path, &aside).is_ok();
+            let msg = if moved {
+                format!("The {what} file could not be read. It was kept as {} and HostForge started without it.", aside.display())
+            } else {
+                format!("The {what} file {} could not be read.", path.display())
+            };
+            (T::default(), Some(msg))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeChoice {
     #[default]
@@ -294,7 +324,18 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &std::path::Path) -> Settings {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let (mut s, _) = load_or_set_aside::<Settings>(path, "settings");
+        s.sanitize();
+        s
+    }
+    /// Keeps hand-edited values in the ranges the Settings page allows.
+    pub fn sanitize(&mut self) {
+        self.scrollback = self.scrollback.clamp(500, crate::term::MAX_SCROLLBACK);
+        if !self.font_size.is_finite() {
+            self.font_size = 14.0;
+        }
+        self.font_size = self.font_size.clamp(8.0, 32.0);
+        self.auto_lock_minutes = self.auto_lock_minutes.min(600);
     }
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
@@ -324,6 +365,29 @@ mod tests {
         let h = Host { name: "Web 1".into(), address: "10.0.0.5".into(), tags: vec!["prod".into()], ..Default::default() };
         assert!(h.matches("web prod"));
         assert!(!h.matches("web staging"));
+    }
+
+    #[test]
+    fn damaged_files_are_kept_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("hostforge-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hosts.json");
+        std::fs::write(&p, b"{ \"hosts\": [ broken").unwrap();
+        let (store, msg) = Store::load_checked(&p);
+        assert!(store.hosts.is_empty());
+        assert!(msg.is_some());
+        assert!(!p.exists());
+        assert_eq!(std::fs::read(dir.join("hosts.json.damaged")).unwrap(), b"{ \"hosts\": [ broken");
+        // Missing file: no message.
+        assert!(Store::load_checked(&p).1.is_none());
+        // Out-of-range settings are pulled back.
+        let sp = dir.join("settings.json");
+        std::fs::write(&sp, br#"{"scrollback": 999999999, "font_size": 900.0}"#).unwrap();
+        let s = Settings::load(&sp);
+        assert_eq!(s.scrollback, crate::term::MAX_SCROLLBACK);
+        assert_eq!(s.font_size, 32.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
