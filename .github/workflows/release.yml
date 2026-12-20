@@ -83,8 +83,9 @@ jobs:
         env:
           VERSION: ${{ steps.package.outputs.version }}
         run: |
+          # The section for this version: "## [X.Y.Z] - date", "## X.Y.Z (date)" or "## X.Y.Z".
           $text = (Get-Content CHANGELOG.md -Raw) -replace "`r`n", "`n"
-          $m = [regex]::Match($text, "(?ms)^## \[$([regex]::Escape($env:VERSION))\][^\n]*\n(.*?)(?=^## \[|\z)")
+          $m = [regex]::Match($text, "(?ms)^## \[?$([regex]::Escape($env:VERSION))\]?(?![\w.-])[^\n]*\n(.*?)(?=^## |\z)")
           if (-not $m.Success -or -not $m.Groups[1].Value.Trim()) { throw "No section for $env:VERSION in CHANGELOG.md" }
           [IO.File]::WriteAllText("$env:RUNNER_TEMP\notes.md", $m.Groups[1].Value.Trim() + "`n")
           Get-Content "$env:RUNNER_TEMP\notes.md"
