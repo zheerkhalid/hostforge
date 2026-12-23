@@ -25,6 +25,8 @@ pub struct Options {
     pub screenshot: Option<PathBuf>,
     pub view: Option<String>,
     pub light: bool,
+    /// High Contrast colours without changing Windows (for pictures).
+    pub contrast: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,12 +97,25 @@ pub struct Tab {
     pub focus: usize,
     pub side: SideTab,
     pub sftp: Option<SftpPanel>,
+    /// The Files view: alone in the tab (no panes), or beside the terminal.
+    pub files: Option<Box<super::files::FilesView>>,
+    /// Open the files as soon as the terminal is connected.
+    pub want_files: bool,
 }
 
 impl Tab {
+    pub fn new(pane: Pane) -> Tab {
+        Tab { custom_title: None, panes: vec![pane], focus: 0, side: SideTab::History, sftp: None, files: None, want_files: false }
+    }
+    pub fn files_only(v: super::files::FilesView) -> Tab {
+        Tab { custom_title: None, panes: Vec::new(), focus: 0, side: SideTab::History, sftp: None, files: Some(Box::new(v)), want_files: false }
+    }
     pub fn title(&self) -> String {
         if let Some(t) = &self.custom_title {
             return t.clone();
+        }
+        if let (true, Some(f)) = (self.panes.is_empty(), &self.files) {
+            return f.host.display_name();
         }
         let names: Vec<String> = self.panes.iter().map(|p| p.host.display_name()).collect();
         names.join(" | ")
@@ -137,6 +152,8 @@ pub struct App {
     pub tag_filter: Option<String>,
     pub collapsed: HashSet<String>,
     pub prompts: VecDeque<PendingPrompt>,
+    /// Demo pictures: the settings page scrolled to the transfers.
+    pub demo_down: bool,
     pub dialog: Option<Dialog>,
     pub forwards: HashMap<String, ForwardHandle>,
     pub toasts: Vec<Toast>,
@@ -164,6 +181,7 @@ pub struct App {
     pub quit_confirmed: bool,
     /// "Start with an empty keychain" was clicked once.
     reset_asked: bool,
+    pub files: super::files::Shared,
 }
 
 impl App {
@@ -206,7 +224,10 @@ impl App {
             settings.theme = model::ThemeChoice::Dark;
         }
         store.hosts.sort_by_key(|h| h.name.to_lowercase());
+        theme::set_contrast(options.contrast || (options.screenshot.is_none() && theme::system_contrast()));
         theme::apply_choice(&cc.egui_ctx, settings.theme);
+        let (files, msgs) = super::files::Shared::new(options.demo, notify.clone());
+        startup_toasts.extend(msgs);
         let mut app = App {
             store,
             side_open: settings.side_panel,
@@ -221,6 +242,7 @@ impl App {
             tag_filter: None,
             collapsed: HashSet::new(),
             prompts: VecDeque::new(),
+            demo_down: false,
             dialog: None,
             forwards: HashMap::new(),
             toasts: Vec::new(),
@@ -244,10 +266,12 @@ impl App {
             keep_settings,
             quit_confirmed: false,
             reset_asked: false,
+            files,
         };
         for t in startup_toasts {
             app.toasts.push(Toast { text: t, error: true, until: f64::MAX });
         }
+        app.files_started();
         if !app.demo && !app.settings.welcomed && app.store.hosts.is_empty() && app.vault.is_some() {
             app.dialog = Some(Dialog::Welcome);
         }
@@ -257,6 +281,10 @@ impl App {
     pub fn id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    pub fn hwnd(&self) -> Option<isize> {
+        self.hwnd
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>, error: bool) {
@@ -341,8 +369,12 @@ impl App {
 
     /// Opens a host in a new tab (the main action: double-click a host).
     pub fn connect(&mut self, host: &Host) {
+        if host.protocol.files_only() {
+            self.open_files(host);
+            return;
+        }
         let pane = self.new_pane(host);
-        self.tabs.push(Tab { custom_title: None, panes: vec![pane], focus: 0, side: SideTab::History, sftp: None });
+        self.tabs.push(Tab::new(pane));
         self.active = Some(self.tabs.len() - 1);
         self.focus_terminal = true;
         self.save_store();
@@ -356,10 +388,15 @@ impl App {
 
     pub fn split(&mut self, tab: usize, host: Option<Host>) {
         let Some(t) = self.tabs.get(tab) else { return };
-        if t.panes.len() >= 2 {
+        if t.panes.len() >= 2 || t.panes.is_empty() {
             return;
         }
         let host = host.or_else(|| t.focused().map(|p| p.host.clone()));
+        if let Some(h) = host.as_ref().filter(|h| h.protocol.files_only()) {
+            let h = h.clone();
+            self.open_files(&h);
+            return;
+        }
         if let Some(h) = host {
             let pane = self.new_pane(&h);
             let t = &mut self.tabs[tab];
@@ -370,12 +407,23 @@ impl App {
     }
 
     pub fn duplicate(&mut self, tab: usize) {
+        if let Some(h) = self.tabs.get(tab).filter(|t| t.panes.is_empty()).and_then(|t| t.files.as_ref()).map(|f| f.host.clone()) {
+            self.open_files(&h);
+            return;
+        }
         if let Some(h) = self.tabs.get(tab).and_then(|t| t.focused()).map(|p| p.host.clone()) {
             self.connect(&h);
         }
     }
 
     pub fn reconnect(&mut self, tab: usize, pane: usize) {
+        if self.tabs.get(tab).is_some_and(|t| t.panes.is_empty()) {
+            if let Some(mut v) = self.tabs[tab].files.take() {
+                v.reconnect(self);
+                self.tabs[tab].files = Some(v);
+            }
+            return;
+        }
         let Some(host) = self.tabs.get(tab).and_then(|t| t.panes.get(pane)).map(|p| p.host.clone()) else { return };
         let fresh = self.new_pane(&host);
         if let Some(p) = self.tabs.get_mut(tab).and_then(|t| t.panes.get_mut(pane)) {
@@ -420,7 +468,7 @@ impl App {
     }
 
     pub fn request_close_tab(&mut self, idx: usize) {
-        let connected = self.tabs.get(idx).is_some_and(|t| t.panes.iter().any(|p| p.live()));
+        let connected = self.tabs.get(idx).is_some_and(|t| t.panes.iter().any(|p| p.live()) || t.files.as_ref().is_some_and(|f| f.busy()));
         if connected && self.settings.confirm_close && !self.demo {
             self.dialog = Some(Dialog::ConfirmCloseTab(idx));
         } else {
@@ -506,6 +554,7 @@ impl App {
         // Questions nobody waits for any more (the server gave up, the tab was closed).
         self.prompts.retain(|p| p.is_waiting());
         let mut remember = Vec::new();
+        let mut adopt: Vec<(usize, String, Arc<Connection>)> = Vec::new();
         let mut notices = Vec::new();
         let mut start_forwards: Vec<(usize, usize)> = Vec::new();
         let now = ctx.input(|i| i.time);
@@ -529,7 +578,8 @@ impl App {
                         Event::Notice(n) => notices.push(n),
                         Event::Connected(c) => {
                             pane.state = PaneState::Connected;
-                            pane.conn = Some(c);
+                            pane.conn = Some(c.clone());
+                            adopt.push((ti, pane.host.id.clone(), c));
                             start_forwards.push((ti, pi));
                         }
                         Event::Closed(reason) => {
@@ -542,6 +592,14 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+        for (ti, id, c) in adopt {
+            if let Some(k) = self.files.conns.get(&id) {
+                k.adopt(c);
+            }
+            if std::mem::take(&mut self.tabs[ti].want_files) {
+                self.toggle_files(ti);
             }
         }
         // Forwarding rules marked "start with the terminal".
@@ -575,6 +633,23 @@ impl App {
         for n in notices {
             self.toasts.push(Toast { text: n, error: true, until: f64::MAX });
         }
+        self.remember(remember);
+    }
+
+    /// A question or notice of a files connection.
+    pub fn site_event(&mut self, view: u64, host: &Host, ev: Event) {
+        match ev {
+            Event::Prompt(p, reply) => {
+                let saved = self.store.host(&host.id).is_some();
+                self.prompts.push_back(PendingPrompt::new(view, host.display_name(), p, reply).saved_host(saved));
+            }
+            Event::Remember(r) => self.remember(vec![r]),
+            Event::Notice(n) => self.toasts.push(Toast { text: n, error: true, until: f64::MAX }),
+            _ => {}
+        }
+    }
+
+    fn remember(&mut self, remember: Vec<Remember>) {
         if !remember.is_empty() {
             if let Some(v) = &mut self.vault {
                 for r in remember {
@@ -599,13 +674,14 @@ impl App {
     // ---- Keyboard shortcuts ------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || !self.prompts.is_empty() || self.editor.is_some() {
+        let asking = self.active.and_then(|a| self.tabs.get(a)).and_then(|t| t.files.as_ref()).is_some_and(|f| f.dialog.is_some());
+        if self.dialog.is_some() || !self.prompts.is_empty() || self.editor.is_some() || asking {
             return;
         }
         let (k, shift_tab, next_tab) = ctx.input(|i| {
             let cs = i.modifiers.ctrl && i.modifiers.shift;
             let pick = |key: Key| cs && i.key_pressed(key);
-            let k = [Key::T, Key::W, Key::D, Key::R, Key::B, Key::K, Key::F].into_iter().find(|&key| pick(key));
+            let k = [Key::T, Key::W, Key::D, Key::R, Key::B, Key::K, Key::F, Key::O].into_iter().find(|&key| pick(key));
             (k, i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::Tab), i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::Tab))
         });
         let tab_count = self.tabs.len();
@@ -630,6 +706,7 @@ impl App {
                 self.reconnect(a, f);
             }
             (Some(Key::F), Some(a)) => self.open_find(a),
+            (Some(Key::O), Some(a)) => self.toggle_files(a),
             (Some(Key::B), _) => {
                 self.side_open = !self.side_open;
                 self.settings.side_panel = self.side_open;
@@ -738,14 +815,19 @@ impl App {
                                 PaneState::Connecting(_) => 0,
                                 PaneState::Closed(_) => 2,
                             });
-                            let worst = state.clone().max().unwrap_or(2);
+                            let alone = t.files.as_ref().filter(|_| t.panes.is_empty());
+                            let worst = alone.map(|f| match f.link {
+                                super::files::Link::Ready => 1,
+                                super::files::Link::Connecting => 0,
+                                super::files::Link::Closed(_) => 2,
+                            }).or_else(|| state.clone().max()).unwrap_or(2);
                             let dotc = widgets::status_dot_color(if worst == 2 { 2 } else if worst == 0 { 0 } else { 1 }, &p);
-                            let color = t.focused().and_then(|pn| pn.host.color).map(|c| {
+                            let color = t.focused().map(|pn| &pn.host).or(alone.map(|f| &f.host)).and_then(|h| h.color).map(|c| {
                                 let [r, g, b] = model::LABELS[c as usize % 8].1;
                                 Color32::from_rgb(r, g, b)
                             });
                             let bell = t.panes.iter().any(|pn| pn.bell.is_some_and(|b| now - b < 1.5));
-                            let (resp, x) = tab_button(ui, &t.title(), Some(dotc), self.active == Some(i), color, bell);
+                            let (resp, x) = tab_button(ui, &if alone.is_some() { Icon::FOLDER.with(&t.title()) } else { t.title() }, Some(dotc), self.active == Some(i), color, bell);
                             if resp.clicked() {
                                 activate = Some(i);
                             }
@@ -753,7 +835,10 @@ impl App {
                                 close = Some(i);
                             }
                             resp.context_menu(|ui| {
-                                for (label, act) in [("Rename…", "rename"), ("Duplicate", "dup"), ("Reconnect", "reconnect"), ("Split right", "split")] {
+                                for (label, act) in [("Rename…", "rename"), ("Duplicate", "dup"), ("Reconnect", "reconnect"), ("Split right", "split"), ("Files beside the terminal", "files")] {
+                                    if alone.is_some() && matches!(act, "split" | "files") {
+                                        continue;
+                                    }
                                     if ui.button(label).clicked() {
                                         menu_action = Some((i, act));
                                         ui.close();
@@ -789,6 +874,10 @@ impl App {
                             self.reconnect(i, f);
                         }
                         "split" => self.split(i, None),
+                        "files" => {
+                            self.active = Some(i);
+                            self.toggle_files(i);
+                        }
                         _ => {}
                     }
                 }
@@ -803,7 +892,10 @@ impl App {
         let p = pal_ctx(ctx);
         egui::TopBottomPanel::bottom("status").exact_height(26.0).frame(Frame::new().fill(p.rail).inner_margin(Margin::symmetric(10, 4))).show(ctx, |ui| {
             let t = &self.tabs[tab];
-            let Some(pane) = t.focused() else { return };
+            let Some(pane) = t.focused() else {
+                super::files::status(self, ui, tab);
+                return;
+            };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let (code, text) = match &pane.state {
@@ -829,6 +921,7 @@ impl App {
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    super::files::speed_label(self, ui);
                     let (r, c) = pane.term.lock().unwrap().size();
                     ui.label(RichText::new(format!("{c} × {r}")).size(12.0).color(p.faint));
                     let rec = self.store.host(&pane.host.id).map(|h| h.history).unwrap_or(false);
@@ -843,10 +936,18 @@ impl App {
 
     fn terminal_area(&mut self, ctx: &egui::Context, tab: usize) {
         let p = pal_ctx(ctx);
+        if self.tabs[tab].panes.is_empty() {
+            egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ctx, |ui| self.show_files(ui, tab));
+            return;
+        }
         if self.side_open {
             egui::SidePanel::right("side").default_width(330.0).width_range(260.0..=560.0).frame(Frame::new().fill(p.card).inner_margin(Margin::same(10)).stroke(Stroke::new(1.0_f32, p.border))).show(ctx, |ui| {
                 super::side::show(self, ui, tab);
             });
+        }
+        if self.tabs[tab].files.is_some() {
+            let w = ctx.available_rect().width();
+            egui::SidePanel::right("files-beside").default_width(w * 0.55).width_range(320.0..=(w - 260.0).max(330.0)).frame(Frame::new().fill(p.bg).stroke(Stroke::new(1.0_f32, p.border))).show(ctx, |ui| self.show_files(ui, tab));
         }
         let dark = ctx.style().visuals.dark_mode;
         let scheme = theme::scheme(&self.settings.scheme, dark);
@@ -1105,8 +1206,22 @@ impl App {
             "forwarding" => self.page = Page::Forwarding,
             "known-hosts" => self.page = Page::KnownHosts,
             "settings" => self.page = Page::Settings,
+            "settings-files" => {
+                self.page = Page::Settings;
+                self.demo_down = true;
+            }
             "editor" => self.editor = self.store.host("web1").cloned().map(super::hosts::Editor::edit),
             "locked" => self.vault = None,
+            "editor-ftp" => self.editor = self.store.host("shop").cloned().map(super::hosts::Editor::edit),
+            v if v.starts_with("files") => self.pose_files(v),
+            "certificate" | "certificate-changed" => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::mem::forget(rx); // a question nobody waits for is not shown
+                let h = self.store.host("shop").cloned().unwrap_or_default();
+                self.open_files(&h);
+                let id = self.tabs[0].files.as_ref().map_or(0, |f| f.id);
+                self.prompts.push_back(PendingPrompt::new(id, h.display_name(), super::files::demo::certificate(view == "certificate-changed"), tx));
+            }
             "terminal" | "split" | "sftp" | "history" | "find" => {
                 self.connect_id("web1");
                 self.connect_id("db1");
@@ -1132,7 +1247,8 @@ impl App {
             "hostkey" => {
                 self.connect_id("web1");
                 self.active = Some(0);
-                let (tx, _rx) = tokio::sync::oneshot::channel();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::mem::forget(rx);
                 let p = ssh::Prompt::HostKey { host: "203.0.113.10".into(), port: 22, algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:7n1Yc0Qx3m0ZJt9dGv1Kp2wq4RfLb8sXeHu5oAiDcE0".into(), changed: Some(vec![("ssh-ed25519".into(), "SHA256:Qe3bW9hYt2Lr0cXk7Mv4Nz8pFd1Gs6Aa5Uo3iJyTqR8".into())]) };
                 self.prompts.push_back(PendingPrompt::new(self.tabs[0].panes[0].id, "web-01".into(), p, tx));
             }
@@ -1351,9 +1467,14 @@ fn tab_button(ui: &mut egui::Ui, title: &str, dot: Option<Color32>, selected: bo
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_view(ctx);
+        if !self.demo && ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) && theme::system_contrast() != theme::contrast() {
+            theme::set_contrast(theme::system_contrast());
+            theme::apply_choice(ctx, self.settings.theme);
+        }
         self.poll_sessions(ctx);
+        self.poll_files(ctx);
         self.auto_lock(ctx);
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed && !self.demo && self.settings.confirm_close && self.prompts.is_empty() && self.live_count() > 0 {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed && !self.demo && self.prompts.is_empty() && (self.settings.confirm_close && self.live_count() > 0 || self.files_running().is_some()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::ConfirmQuit(self.live_count()));
         }
@@ -1369,7 +1490,9 @@ impl eframe::App for App {
         // Dropped files go to the SFTP panel of the active tab.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
-            if let Some(a) = self.active {
+            if let Some(a) = self.active.filter(|a| self.tabs.get(*a).is_some_and(|t| t.files.is_some())) {
+                self.drop_on_files(ctx, a, dropped);
+            } else if let Some(a) = self.active {
                 super::side::upload_dropped(self, a, dropped, ctx.input(|i| i.time));
             }
         }
@@ -1406,8 +1529,19 @@ impl eframe::App for App {
         super::hosts::editor(self, ctx);
         super::dialogs::prompts(self, ctx);
         super::dialogs::dialogs(self, ctx);
+        self.files_questions(ctx);
         self.toasts(ctx);
         self.handle_screenshot(ctx);
+    }
+
+    /// A drag out of the window ends in another program: egui never saw the
+    /// button come up.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if std::mem::take(&mut self.files.release_pointer) {
+            let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+            raw.events.insert(0, egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: raw.modifiers });
+            raw.events.insert(1, egui::Event::PointerGone);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1418,6 +1552,7 @@ impl eframe::App for App {
                 }
             }
         }
+        self.end_files();
         self.save_settings();
     }
 }

@@ -4,6 +4,42 @@ All notable changes to HostForge are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-23
+
+### Added
+
+- **A file-transfer client.** Double-click an FTP, FTPS or SFTP host, or choose *Open files* on any
+  SSH host, for a tab with two panes: this PC and the server. Sorting, filter, hidden files,
+  bookmarks, an editable path, back and forward, context menus, and keys for everything. A folder
+  with 50,000 files scrolls smoothly.
+- **FTP and FTPS** (explicit and implicit) next to SFTP, for modern and very old servers: passive and
+  active mode, other name encodings, resume, and anonymous sign-in. FTPS checks the certificate with Windows. An
+  unknown one is shown with its fingerprint and trusted only if you say so; when a trusted one
+  changes, the connection stops. HostForge never falls back to plain FTP, and marks plain FTP as
+  *not encrypted*.
+- **Drag and drop** between the panes, from Explorer into a server folder, and from the server to
+  Explorer or the desktop. Copy and paste of files works too.
+- **A transfer queue**: several files at once, pause, resume, cancel, retry, reorder, speed limits,
+  and automatic reconnects. Files get their final name only when they are complete. The queue is
+  still there after a restart, and contains no passwords.
+- **Questions about existing files** show both sizes and dates: overwrite, if newer, if the size differs,
+  resume, rename or skip, for one file or for all.
+- **Compare and synchronise** folders, with a preview in which every line can be unticked. Nothing is
+  deleted unless you turn that on.
+- **Edit a server file** in the program you like; it is uploaded when you save, and HostForge warns if
+  the server's copy changed meanwhile.
+- New folder and file, rename, move, delete, permissions, properties, and find by name on the server.
+- Each site remembers its last folders on both sides, and can have starting folders.
+- The hosts list accepts `ftp://`, `ftps://` and `sftp://` addresses, and can import sites from
+  another program's exported `.xml` or `.ini` file that you pick.
+- A log for each connection, with passwords left out.
+- Windows High Contrast colours.
+
+### Changed
+
+- Backups also contain the certificates you trust. Keychains, hosts, settings and backups from
+  earlier versions open unchanged.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

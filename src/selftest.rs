@@ -28,6 +28,7 @@ pub fn run() -> i32 {
     check("command history capture", history());
     check("ssh config and PuTTY parsers", import());
     check("SSH to a local test server (shell, SFTP, forwarding)", ssh_round_trip(&dir));
+    check("FTP transfers to a local test server (up, down, compare)", ftp_round_trip(&dir));
     testserver::remove_dir(&dir);
     if failed == 0 {
         println!("All checks passed.");
@@ -35,6 +36,38 @@ pub fn run() -> i32 {
     } else {
         println!("{failed} check(s) failed.");
         1
+    }
+}
+
+fn ftp_round_trip(dir: &std::path::Path) -> Result<(), String> {
+    use crate::files::{certs::CertStore, connector::Connector, testftp, transfer};
+    let (here, there, back) = (dir.join("ftp here"), dir.join("ftp there"), dir.join("ftp back"));
+    for d in [&here.join("sub"), &there, &back] {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let bytes: Vec<u8> = (0..1_500_000u32).map(|n| (n * 31 % 251) as u8).collect();
+    std::fs::write(here.join("sub/سڵاو.bin"), &bytes).map_err(|e| e.to_string())?;
+    let srv = ssh::runtime().block_on(testftp::start(testftp::Options::new(there))).map_err(|e| e.to_string())?;
+    let host = Host { name: "selftest".into(), address: "127.0.0.1".into(), port: srv.port, username: testftp::USER.into(), protocol: crate::model::Protocol::Ftp, ..Default::default() };
+    let target = Target { host, password: Some(zeroize::Zeroizing::new(testftp::PASSWORD.into())), key: None };
+    let known = Arc::new(Mutex::new(KnownHosts::in_memory()));
+    let conn = Connector::new(vec![target], known, Arc::new(Mutex::new(CertStore::in_memory())), Arc::new(|| {})).map_err(|e| e.to_string())?;
+    let queue = transfer::Engine::new(None, Arc::new(|| {}));
+    queue.register("s", conn, 2);
+    for (up, local, remote) in [(true, here.join("sub"), "/sub"), (false, back.join("sub"), "/sub")] {
+        queue.add("s", vec![transfer::NewJob { up, local, remote: remote.into(), folder: true, ..Default::default() }]);
+        let start = std::time::Instant::now();
+        while !queue.idle() {
+            if start.elapsed() > Duration::from_secs(20) {
+                return Err("the transfer did not finish".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    match std::fs::read(back.join("sub/سڵاو.bin")) {
+        Ok(b) if b == bytes => Ok(()),
+        Ok(_) => Err("the contents differ".into()),
+        Err(e) => Err(e.to_string()),
     }
 }
 

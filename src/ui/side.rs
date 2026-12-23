@@ -381,7 +381,7 @@ fn history(app: &mut App, ui: &mut egui::Ui, tab: usize) {
     ui.separator();
     if saved {
         let mut rec = recording;
-        if ui.checkbox(&mut rec, "Record commands for this host").changed() {
+        if crate::ui::widgets::check(ui, &mut rec, "Record commands for this host").changed() {
             if let Some(h) = app.store.host_mut(&host_id) {
                 h.history = rec;
             }

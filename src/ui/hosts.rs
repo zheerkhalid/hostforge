@@ -3,10 +3,9 @@
 
 use super::app::App;
 use super::dialogs::Dialog;
-use super::side::SideTab;
 use super::theme::{pal, semibold, Icon};
 use super::widgets;
-use crate::model::{AuthMethod, Host, LABELS};
+use crate::model::{AuthMethod, Host, Protocol, LABELS};
 use eframe::egui::{self, vec2, Align, Color32, Layout, RichText, Sense, Stroke};
 use zeroize::Zeroizing;
 
@@ -17,9 +16,51 @@ fn label_color(c: Option<u8>) -> Option<Color32> {
     })
 }
 
-/// `user@host:port` typed into the search box, for quick connect.
+/// `user@host:port` or `ftp://…` typed into the search box, for quick connect.
 fn quick_target(s: &str) -> Option<Host> {
     let s = s.trim();
+    if let Some((scheme, rest)) = s.split_once("://") {
+        let protocol = match scheme.to_ascii_lowercase().as_str() {
+            "ssh" | "sftp" => Protocol::Ssh,
+            "ftp" => Protocol::Ftp,
+            "ftpes" => Protocol::FtpsExplicit,
+            "ftps" => Protocol::FtpsImplicit,
+            _ => return None,
+        };
+        let (at, dir) = rest.split_once('/').map_or((rest, String::new()), |(a, d)| (a, format!("/{d}")));
+        // A password in an address would end up in the tab's name: it is asked for instead.
+        let (user, host) = at.rsplit_once('@').unwrap_or(("", at));
+        let user = user.split(':').next().unwrap_or("");
+        let unescape = |s: &str| {
+            let b = s.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                match (b[i], s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())) {
+                    (b'%', Some(v)) => {
+                        out.push(v);
+                        i += 3;
+                    }
+                    (c, _) => {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        let user = unescape(user);
+        let dir = unescape(&dir);
+        let (_, address, port) = crate::import::parse_destination(host);
+        if address.is_empty() || address.contains(char::is_whitespace) {
+            return None;
+        }
+        let given = host.rsplit_once(':').is_some_and(|(h, p)| p.parse::<u16>().is_ok() && (!h.contains(':') || h.ends_with(']')));
+        let mut h = Host { name: address.clone(), address, username: user, port: if given { port } else { protocol.default_port() }, protocol, ..Default::default() };
+        h.files.anonymous = protocol.files_only() && h.username.is_empty();
+        h.files.remote_dir = if dir == "/" { String::new() } else { dir };
+        return Some(h);
+    }
     let s = s.strip_prefix("ssh ").map(str::trim).unwrap_or(s);
     if s.is_empty() || s.contains(char::is_whitespace) || !(s.contains('@') || s.contains('.') || s.contains(':')) {
         return None;
@@ -35,7 +76,8 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     let p = pal(ui);
     let mut import_ssh = false;
     let mut import_putty = false;
-    widgets::page_header(ui, "Hosts", "Double-click a host to connect. Each connection opens in its own tab.", |ui| {
+    let mut import_sites = false;
+    widgets::page_header(ui, "Hosts", "Double-click a host to connect. Right-click it for its files.", |ui| {
         if widgets::primary_button(ui, &Icon::ADD.with("New host"), true).clicked() {
             app.editor = Some(Editor::new(app.tag_filter.clone()));
         }
@@ -47,6 +89,10 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             }
             if ui.button("From PuTTY saved sessions").clicked() {
                 import_putty = true;
+                ui.close();
+            }
+            if ui.button("From another file-transfer program (.xml, .ini)…").clicked() {
+                import_sites = true;
                 ui.close();
             }
             ui.separator();
@@ -62,10 +108,13 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     if import_putty {
         import_from_putty(app);
     }
+    if import_sites {
+        choose_sites(app);
+    }
 
     // Search and tag filter.
     ui.horizontal(|ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut app.search).hint_text(widgets::hint_text(ui, "Search hosts, or type user@host:port to connect")).desired_width(420.0).margin(vec2(10.0, 7.0)));
+        let r = ui.add(egui::TextEdit::singleline(&mut app.search).hint_text(widgets::hint_text(ui, "Search hosts, or type user@host or ftp://host to connect")).desired_width(420.0).margin(vec2(10.0, 7.0)));
         if app.focus_search {
             r.request_focus();
             app.focus_search = false;
@@ -189,15 +238,15 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
         let Some(h) = app.store.host(&id).cloned() else { return };
         match what {
             "connect" => app.connect(&h),
-            "sftp" => {
+            "sftp" => app.open_files(&h),
+            "both" => {
                 app.connect(&h);
-                if let Some(a) = app.active {
-                    app.tabs[a].side = SideTab::Files;
-                    app.side_open = true;
+                if let Some(t) = app.active.and_then(|a| app.tabs.get_mut(a)) {
+                    t.want_files = true;
                 }
             }
             "split" => {
-                if let Some(a) = app.tabs.iter().rposition(|t| t.panes.len() < 2) {
+                if let Some(a) = app.tabs.iter().rposition(|t| t.panes.len() == 1) {
                     app.split(a, Some(h));
                     app.active = Some(a);
                 } else {
@@ -247,17 +296,24 @@ fn grid(app: &App, ui: &mut egui::Ui, hosts: &[Host], action: &mut Option<(Strin
                 let maxw = rect.right() - tx - 12.0;
                 let name = painter.layout(h.display_name(), semibold(15.0), p.text, maxw);
                 painter.galley(egui::pos2(tx, rect.top() + 14.0), name, p.text);
+                if h.protocol.files_only() {
+                    // Plain FTP is marked wherever the host appears.
+                    let plain = h.protocol == Protocol::Ftp;
+                    let g = painter.layout_no_wrap(if plain { "FTP, not encrypted" } else { "FTPS" }.to_string(), egui::FontId::proportional(11.0), if plain { p.warn } else { p.muted });
+                    painter.galley(egui::pos2(rect.right() - g.size().x - 24.0, rect.top() + 8.0), g, p.muted);
+                }
                 let sub = if app.settings.privacy {
                     "••••••".to_string()
                 } else {
                     h.target()
                 };
                 let auth = match h.auth {
+                    _ if h.protocol.files_only() => "",
                     AuthMethod::Password => "",
                     AuthMethod::Key => " · key",
                     AuthMethod::Agent => " · agent",
                 };
-                let jump = if h.jump.is_some() { " · via jump" } else { "" };
+                let jump = if h.jump.is_some() && !h.protocol.files_only() { " · via jump" } else { "" };
                 let sub_g = painter.layout_no_wrap(format!("{sub}{auth}{jump}"), egui::FontId::proportional(12.5), p.muted);
                 painter.with_clip_rect(egui::Rect::from_min_max(egui::pos2(tx, rect.top()), egui::pos2(rect.right() - 10.0, rect.bottom()))).galley(egui::pos2(tx, rect.top() + 35.0), sub_g, p.muted);
                 let mut x = tx;
@@ -272,7 +328,7 @@ fn grid(app: &App, ui: &mut egui::Ui, hosts: &[Host], action: &mut Option<(Strin
                     painter.galley(tr.min + vec2(6.0, 1.0), g, p.muted);
                     x += tw + 5.0;
                 }
-                let live = app.tabs.iter().flat_map(|t| t.panes.iter()).any(|pn| pn.host.id == h.id && pn.live());
+                let live = app.tabs.iter().flat_map(|t| t.panes.iter()).any(|pn| pn.host.id == h.id && pn.live()) || app.tabs.iter().filter_map(|t| t.files.as_ref()).any(|f| f.host.id == h.id && f.link == super::files::Link::Ready);
                 if live {
                     painter.circle_filled(egui::pos2(rect.right() - 14.0, rect.top() + 14.0), 4.5, p.ok);
                 }
@@ -281,7 +337,10 @@ fn grid(app: &App, ui: &mut egui::Ui, hosts: &[Host], action: &mut Option<(Strin
                 }
                 resp.context_menu(|ui| {
                     ui.set_min_width(190.0);
-                    for (label, act) in [("Connect", "connect"), ("Connect in split view", "split"), ("Open files (SFTP)", "sftp")] {
+                    for (label, act) in [("Connect", "connect"), ("Connect in split view", "split"), ("Open files", "sftp"), ("Terminal and files side by side", "both")] {
+                        if h.protocol.files_only() && act != "sftp" {
+                            continue;
+                        }
                         if ui.button(label).clicked() {
                             *action = Some((h.id.clone(), act));
                             ui.close();
@@ -354,6 +413,47 @@ fn import_from_putty(app: &mut App) {
     }
 }
 
+fn choose_sites(app: &mut App) {
+    if app.demo {
+        app.dialog = Some(Dialog::Info("Import is turned off in the demo.".into()));
+        return;
+    }
+    let Some(path) = rfd::FileDialog::new().set_title("Choose an exported site list").add_filter("Site lists", &["xml", "ini"]).add_filter("All files", &["*"]).pick_file() else { return };
+    app.dialog = Some(match crate::files::sites::read(&path) {
+        Ok(s) => Dialog::SitesReview { checked: vec![true; s.sites.len()], sites: s.sites, skipped: s.skipped, passwords: false },
+        Err(e) => Dialog::Info(e),
+    });
+}
+
+/// Adds the ticked sites. Those already saved are left as they are.
+pub fn add_sites(app: &mut App, sites: &[crate::files::sites::Site], checked: &[bool], passwords: bool) -> String {
+    let (mut new, mut known) = (0, 0);
+    for (s, _) in sites.iter().zip(checked).filter(|x| *x.1) {
+        if app.store.hosts.iter().any(|h| s.is_host(h)) {
+            known += 1;
+            continue;
+        }
+        let mut h = Host { name: s.name.clone(), group: s.group.clone(), address: s.address.clone(), port: s.port, username: s.username.clone(), protocol: s.protocol, ..Default::default() };
+        h.files.anonymous = s.anonymous;
+        h.files.remote_dir = s.remote_dir.clone();
+        h.files.local_dir = s.local_dir.clone();
+        if let (true, Some(pw), Some(v)) = (passwords, &s.password, &mut app.vault) {
+            v.data.passwords.insert(h.id.clone(), pw.to_string());
+        }
+        if !h.group.is_empty() && !app.store.groups.contains(&h.group) {
+            app.store.groups.push(h.group.clone());
+        }
+        app.store.hosts.push(h);
+        new += 1;
+    }
+    app.store.hosts.sort_by_key(|h| h.display_name().to_lowercase());
+    app.save_store();
+    if passwords {
+        app.save_vault();
+    }
+    format!("{new} site(s) added{}", if known > 0 { format!(", {known} already saved") } else { String::new() })
+}
+
 // ---------------------------------------------------------------------------
 // Editor
 // ---------------------------------------------------------------------------
@@ -385,7 +485,7 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
     let p = super::theme::pal_ctx(ctx);
     let has_saved_pw = app.vault_data().is_some_and(|d| d.passwords.contains_key(&ed.host.id));
     let keys: Vec<(String, String)> = app.vault_data().map(|d| d.keys.iter().map(|k| (k.id.clone(), format!("{}  ({})", k.name, k.algorithm))).collect()).unwrap_or_default();
-    let others: Vec<(String, String)> = app.store.hosts.iter().filter(|h| h.id != ed.host.id).map(|h| (h.id.clone(), h.display_name())).collect();
+    let others: Vec<(String, String)> = app.store.hosts.iter().filter(|h| h.id != ed.host.id && !h.protocol.files_only()).map(|h| (h.id.clone(), h.display_name())).collect();
     let groups = app.store.all_groups();
     let mut close = false;
     let mut save = false;
@@ -396,6 +496,21 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
         egui::ScrollArea::vertical().max_height(ctx.screen_rect().height() - 220.0).show(ui, |ui| {
             let h = &mut ed.host;
             widgets::section(ui, "Server");
+            widgets::label_row(ui, "Protocol", |ui| {
+                let was = h.protocol;
+                egui::ComboBox::from_id_salt("protocol").selected_text(h.protocol.label()).width(300.0).show_ui(ui, |ui| {
+                    for x in Protocol::ALL {
+                        ui.selectable_value(&mut h.protocol, x, x.label());
+                    }
+                });
+                if h.protocol != was && h.port == was.default_port() {
+                    h.port = h.protocol.default_port();
+                }
+            });
+            if h.protocol == Protocol::Ftp {
+                widgets::note(ui, Icon::WARNING, p.warn, "Plain FTP is not encrypted: anyone on the way can read the password and the files. Choose FTPS or SFTP if the server offers it.");
+            }
+            let ftp = h.protocol.files_only();
             widgets::label_row(ui, "Name", |ui| {
                 widgets::text_field(ui, &mut h.name, "web-01", 360.0);
             });
@@ -409,7 +524,13 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
             });
             ui.add_space(4.0);
             widgets::section(ui, "Sign-in");
-            widgets::label_row(ui, "Method", |ui| {
+            if ftp {
+                widgets::label_row(ui, "", |ui| {
+                    crate::ui::widgets::check(ui, &mut h.files.anonymous, "Anonymous (no user name or password)");
+                });
+                h.auth = AuthMethod::Password;
+            } else {
+                widgets::label_row(ui, "Method", |ui| {
                 for m in [AuthMethod::Password, AuthMethod::Key, AuthMethod::Agent] {
                     let label = match m {
                         AuthMethod::Password => "Password",
@@ -419,7 +540,9 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
                     ui.radio_value(&mut h.auth, m, label);
                 }
             });
+            }
             match h.auth {
+                AuthMethod::Password if ftp && h.files.anonymous => {}
                 AuthMethod::Password => {
                     widgets::label_row(ui, "Password", |ui| {
                         let hint = if has_saved_pw && !ed.forget_password { "saved in the keychain (type to change)" } else { "leave empty to be asked each time" };
@@ -484,7 +607,38 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
                 }
             });
             ui.add_space(4.0);
+            widgets::section(ui, "Files");
+            widgets::label_row(ui, "Server folder", |ui| {
+                widgets::text_field(ui, &mut h.files.remote_dir, "empty: where you were last time", 360.0);
+            });
+            widgets::label_row(ui, "Folder on this PC", |ui| {
+                widgets::text_field(ui, &mut h.files.local_dir, "empty: where you were last time", 270.0);
+                if widgets::button(ui, "Choose…").clicked() && !app.demo {
+                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                        h.files.local_dir = d.display().to_string();
+                    }
+                }
+            });
+            widgets::label_row(ui, "Transfers at once", |ui| {
+                ui.add(egui::DragValue::new(&mut h.files.transfers).range(0..=16));
+                widgets::small(ui, "0 uses the number from Settings");
+            });
+            if ftp {
+                widgets::label_row(ui, "File names", |ui| {
+                    let cur = crate::files::encoding::CHOICES.iter().find(|c| c.0 == h.files.encoding).map_or("Automatic", |c| c.1);
+                    egui::ComboBox::from_id_salt("encoding").selected_text(cur).width(300.0).show_ui(ui, |ui| {
+                        for (id, name) in crate::files::encoding::CHOICES {
+                            ui.selectable_value(&mut h.files.encoding, id.to_string(), name);
+                        }
+                    });
+                });
+                widgets::label_row(ui, "Data connection", |ui| {
+                    crate::ui::widgets::check(ui, &mut h.files.active, "Active mode (only if the normal, passive mode fails)");
+                });
+            }
+            ui.add_space(4.0);
             widgets::section(ui, "Advanced");
+            if !ftp {
             widgets::label_row(ui, "Jump host", |ui| {
                 let current = h.jump.as_ref().and_then(|id| others.iter().find(|(k, _)| k == id)).map(|(_, n)| n.clone()).unwrap_or_else(|| "None (connect directly)".into());
                 egui::ComboBox::from_id_salt("jump").selected_text(current).width(300.0).show_ui(ui, |ui| {
@@ -494,16 +648,19 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
                     }
                 });
             });
+            }
             widgets::label_row(ui, "Keep-alive", |ui| {
                 ui.add(egui::DragValue::new(&mut h.keepalive).range(0..=3600).suffix(" s"));
                 widgets::small(ui, "0 turns it off");
             });
+            if !ftp {
             widgets::label_row(ui, "History", |ui| {
-                ui.checkbox(&mut h.history, "Record the commands typed in this host's tabs");
+                crate::ui::widgets::check(ui, &mut h.history, "Record the commands typed in this host's tabs");
             });
             widgets::label_row(ui, "Startup command", |ui| {
                 widgets::text_field(ui, &mut h.startup_command, "e.g. cd /var/www && ls", 360.0);
             });
+            }
             widgets::label_row(ui, "Notes", |ui| {
                 ui.add(egui::TextEdit::multiline(&mut h.notes).desired_rows(2).desired_width(360.0));
             });
@@ -542,6 +699,12 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
         h.username = h.username.trim().to_string();
         h.group = h.group.trim().to_string();
         h.tags = ed.tags_text.split(',').map(|t| t.trim().trim_start_matches('#').to_string()).filter(|t| !t.is_empty()).collect();
+        if h.protocol.files_only() {
+            h.jump = None;
+            h.key_id = None;
+        } else {
+            h.files.anonymous = false;
+        }
         if h.address.is_empty() {
             ed.error = Some("Fill in the address.".into());
             app.editor = Some(ed);
@@ -553,7 +716,7 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
             return;
         }
         if let Some(v) = &mut app.vault {
-            if ed.forget_password || h.auth != AuthMethod::Password {
+            if ed.forget_password || h.auth != AuthMethod::Password || h.files.anonymous {
                 v.data.passwords.remove(&h.id);
             }
             if ed.password_touched && !ed.password.is_empty() && h.auth == AuthMethod::Password {
@@ -577,4 +740,32 @@ pub fn editor(app: &mut App, ctx: &egui::Context) {
         return;
     }
     app.editor = Some(ed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_addresses() {
+        let q = |s: &str| {
+            let h = quick_target(s)?;
+            Some((h.protocol, h.address, h.port, h.username, h.files.anonymous, h.files.remote_dir))
+        };
+        let t = |p, a: &str, port, u: &str, anon, d: &str| Some((p, a.to_string(), port, u.to_string(), anon, d.to_string()));
+        assert_eq!(q("ops@203.0.113.7:2222"), t(Protocol::Ssh, "203.0.113.7", 2222, "ops", false, ""));
+        assert_eq!(q("sftp://ops@example.test/srv/www"), t(Protocol::Ssh, "example.test", 22, "ops", false, "/srv/www"));
+        assert_eq!(q("ftp://example.test"), t(Protocol::Ftp, "example.test", 21, "", true, ""));
+        assert_eq!(q("FTP://example.test:2121/"), t(Protocol::Ftp, "example.test", 2121, "", true, ""));
+        assert_eq!(q("ftps://me@[2001:db8::1]/a%20b/%D8%B3"), t(Protocol::FtpsImplicit, "2001:db8::1", 990, "me", false, "/a b/س"));
+        assert_eq!(q("ftpes://a%40b@example.test:990"), t(Protocol::FtpsExplicit, "example.test", 990, "a@b", false, ""));
+        // A percent sign that means nothing stays, and never cuts a letter in half.
+        assert_eq!(q("ftp://u@h.test/%zz%سڵاو%"), t(Protocol::Ftp, "h.test", 21, "u", false, "/%zz%سڵاو%"));
+        for bad in ["http://example.test", "ftp://", "ftp://a b/", "just words"] {
+            assert_eq!(q(bad), None, "{bad}");
+        }
+        // A password in the address is dropped, not shown.
+        let h = quick_target("ftp://me:S3cret@example.test/x").unwrap();
+        assert!(!format!("{h:?}").contains("S3cret") && h.username == "me");
+    }
 }

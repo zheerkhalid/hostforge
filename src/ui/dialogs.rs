@@ -2,7 +2,7 @@
 //! the other modal dialogs.
 
 use super::app::App;
-use super::theme::{pal_ctx, semibold, Icon};
+use super::theme::{pal_ctx, semibold, Icon, Palette};
 use super::widgets;
 use crate::import::Imported;
 use crate::keys::{self, ImportError, KeyKind};
@@ -41,7 +41,7 @@ impl PendingPrompt {
         };
         PendingPrompt { pane_id, label, prompt, reply: Some(reply), inputs: (0..n).map(|_| Zeroizing::new(String::new())).collect(), remember: false, saved: false, verified: false }
     }
-    fn answer(&mut self, a: Answer) {
+    pub fn answer(&mut self, a: Answer) {
         if let Some(r) = self.reply.take() {
             let _ = r.send(a);
         }
@@ -52,7 +52,7 @@ pub fn prompts(app: &mut App, ctx: &egui::Context) {
     let Some(pp) = app.prompts.front_mut() else { return };
     let p = pal_ctx(ctx);
     // The tab that asks becomes visible.
-    if let Some(i) = app.tabs.iter().position(|t| t.panes.iter().any(|x| x.id == pp.pane_id)) {
+    if let Some(i) = app.tabs.iter().position(|t| t.panes.iter().any(|x| x.id == pp.pane_id) || t.files.as_ref().is_some_and(|f| f.id == pp.pane_id)) {
         app.active = Some(i);
     }
     let mut done: Option<Answer> = None;
@@ -96,7 +96,7 @@ pub fn prompts(app: &mut App, ctx: &egui::Context) {
                 ui.label(RichText::new("Key the server offers now:").color(p.muted));
                 widgets::mono(ui, &format!("{algorithm}\n{fingerprint}"));
                 ui.add_space(6.0);
-                ui.checkbox(&mut pp.verified, "I checked the new fingerprint with the server's administrator, and the change is expected");
+                crate::ui::widgets::check(ui, &mut pp.verified, "I checked the new fingerprint with the server's administrator, and the change is expected");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if widgets::danger_button(ui, "Replace the stored key and connect", pp.verified).clicked() {
@@ -110,6 +110,7 @@ pub fn prompts(app: &mut App, ctx: &egui::Context) {
                 });
             });
         }
+        Prompt::Certificate { host, port, problem } => certificate_prompt(ctx, &p, &host, port, &problem, &mut pp.verified, &mut done),
         Prompt::Username { label: who } => {
             let esc = widgets::modal(ctx, "prompt", 440.0, |ui| {
                 widgets::modal_title(ui, "User name");
@@ -147,7 +148,7 @@ pub fn prompts(app: &mut App, ctx: &egui::Context) {
                     r.request_focus();
                 }
                 if pp.saved || !is_pw {
-                    ui.checkbox(&mut pp.remember, if is_pw { "Save in the keychain (only if it works)" } else { "Remember the passphrase in the keychain" });
+                    crate::ui::widgets::check(ui, &mut pp.remember, if is_pw { "Save in the keychain (only if it works)" } else { "Remember the passphrase in the keychain" });
                 }
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -209,6 +210,8 @@ pub enum Dialog {
     DeleteHost(String),
     RenameTab(usize, String),
     ImportReview { source: String, items: Vec<Imported>, checked: Vec<bool> },
+    /// Saved sites of another file-transfer program.
+    SitesReview { sites: Vec<crate::files::sites::Site>, skipped: Vec<(String, String)>, checked: Vec<bool>, passwords: bool },
     BackupImport { path: Option<PathBuf>, password: Zeroizing<String>, error: Option<String> },
     BackupExport { pw1: Zeroizing<String>, pw2: Zeroizing<String>, error: Option<String> },
     KeyGen { name: String, kind: KeyKind, passphrase: Zeroizing<String>, comment: String, error: Option<String> },
@@ -297,7 +300,8 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
             let name = app.tabs.get(i).map(|t| t.title()).unwrap_or_default();
             let esc = widgets::modal(ctx, "close", 420.0, |ui| {
                 widgets::modal_title(ui, "Close this tab?");
-                widgets::para(ui, &format!("{name} is still connected. Programs running in it will be stopped."));
+                let working = app.tabs.get(i).is_some_and(|t| t.panes.is_empty());
+                widgets::para(ui, &if working { format!("HostForge is still changing files on {name}. Closing the tab stops that in the middle. Transfers in the queue go on.") } else { format!("{name} is still connected. Programs running in it will be stopped.") });
                 let (ok, cancel) = buttons(ui, "Close tab", true, true);
                 if ok || enter {
                     app.close_tab(i);
@@ -310,7 +314,12 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
         Dialog::ConfirmQuit(n) => {
             let esc = widgets::modal(ctx, "quit", 440.0, |ui| {
                 widgets::modal_title(ui, "Close HostForge?");
-                widgets::para(ui, &format!("{n} terminal(s) or tunnel(s) are still connected. Closing the window ends them and stops the programs running in them."));
+                if *n > 0 {
+                    widgets::para(ui, &format!("{n} terminal(s) or tunnel(s) are still connected. Closing the window ends them and stops the programs running in them."));
+                }
+                if let Some(t) = app.files_running() {
+                    widgets::para(ui, &t);
+                }
                 let (ok, cancel) = buttons(ui, "Close HostForge", true, true);
                 if ok || enter {
                     app.quit_confirmed = true;
@@ -356,6 +365,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                         v.data.history.remove(&id);
                     }
                     app.drop_orphan_forwards();
+                    app.forget_files(&id);
                     app.save_store();
                     app.save_vault();
                     app.editor = None;
@@ -389,7 +399,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                     for (i, it) in items.iter().enumerate() {
                         let exists = app.store.hosts.iter().any(|h| h.address.eq_ignore_ascii_case(&it.host.address) && h.port == it.host.port && h.username == it.host.username);
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut checked[i], "");
+                            crate::ui::widgets::check(ui, &mut checked[i], "");
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&it.alias).font(semibold(14.0)));
                                 let mut sub = it.host.target();
@@ -418,10 +428,47 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
             });
             keep &= !esc;
         }
+        Dialog::SitesReview { sites, skipped, checked, passwords } => {
+            let esc = widgets::modal(ctx, "sites", 600.0, |ui| {
+                widgets::modal_title(ui, "Import saved sites");
+                widgets::para(ui, "Choose the sites to add to your hosts.");
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for (s, on) in sites.iter().zip(checked.iter_mut()) {
+                        ui.horizontal(|ui| {
+                            crate::ui::widgets::check(ui, on, "");
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(if s.name.is_empty() { &s.address } else { &s.name }).font(semibold(14.0)));
+                                let who = if s.anonymous { "anonymous".to_string() } else { s.username.clone() };
+                                let known = app.store.hosts.iter().any(|h| s.is_host(h));
+                                widgets::small(ui, &format!("{} · {who}{}{}:{}{}{}", s.protocol.label(), if who.is_empty() { "" } else { "@" }, s.address, s.port, if s.group.is_empty() { String::new() } else { format!(" · {}", s.group) }, if known { " · already saved" } else { "" }));
+                            });
+                        });
+                    }
+                    for (n, why) in skipped.iter() {
+                        ui.label(RichText::new(format!("{n}: left out. {why}")).size(12.5).color(p.warn));
+                    }
+                });
+                let open = sites.iter().zip(checked.iter()).filter(|(s, on)| **on && s.password.is_some()).count();
+                if open > 0 {
+                    ui.add_space(6.0);
+                    crate::ui::widgets::check(ui, passwords, format!("Also take over {open} password(s)"));
+                    widgets::small(ui, "This file stores them readable for anyone who has it. In HostForge they go into the encrypted keychain. Delete the file afterwards if you no longer need it.");
+                }
+                let n = checked.iter().filter(|c| **c).count();
+                let (ok, cancel) = buttons(ui, &format!("Import {n} site(s)"), n > 0, false);
+                if ok {
+                    let done = super::hosts::add_sites(app, sites, checked, *passwords);
+                    app.toast(ctx, done, false);
+                    keep = false;
+                }
+                keep &= !cancel;
+            });
+            keep &= !esc;
+        }
         Dialog::BackupExport { pw1, pw2, error } => {
             let esc = widgets::modal(ctx, "bexport", 460.0, |ui| {
                 widgets::modal_title(ui, "Export an encrypted backup");
-                widgets::para(ui, "Everything goes in one file: hosts, keys, saved passwords, snippets, history and trusted server keys. Choose a password for it; without that password the file cannot be opened.");
+                widgets::para(ui, "Everything goes in one file: hosts, keys, saved passwords, snippets, history, trusted server keys and certificates. Choose a password for it; without that password the file cannot be opened.");
                 widgets::password_field(ui, pw1, "Backup password (8+ characters)", f32::INFINITY);
                 widgets::password_field(ui, pw2, "Repeat the password", f32::INFINITY);
                 if let Some(e) = error.as_ref() {
@@ -444,6 +491,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                             settings: app.settings.clone(),
                             vault: app.vault_data().cloned().unwrap_or_default(),
                             known_hosts: std::fs::read_to_string(crate::paths::known_hosts_file()).unwrap_or_default(),
+                            certificates: app.files.certs.lock().unwrap().pins.clone(),
                         };
                         match crate::backup::export(&b, pw1, crate::crypto::KdfParams::STRONG).and_then(|bytes| crate::paths::write_atomic(&path, &bytes).map_err(|e| e.to_string())) {
                             Ok(()) => {
@@ -490,6 +538,9 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                                         let _ = kh.add(&e.host, e.port, &k, false);
                                     }
                                 }
+                            }
+                            if let Err(e) = app.files.certs.lock().unwrap().add_missing(&b.certificates) {
+                                app.toasts.push(super::app::Toast { text: e, error: true, until: f64::MAX });
                             }
                             app.save_store();
                             app.save_vault();
@@ -554,7 +605,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                 if *needs_passphrase {
                     widgets::para(ui, "This key is protected by a passphrase. Type it so HostForge can read the key.");
                     widgets::password_field(ui, passphrase, "Passphrase", f32::INFINITY);
-                    ui.checkbox(remember, "Remember the passphrase in the keychain");
+                    crate::ui::widgets::check(ui, remember, "Remember the passphrase in the keychain");
                 }
                 if let Some(e) = error.as_ref() {
                     ui.label(RichText::new(e.as_str()).color(p.danger));
@@ -712,7 +763,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
             keep &= !esc;
         }
         Dialog::ForwardEdit(rule, is_new) => {
-            let hosts: Vec<(String, String)> = app.store.hosts.iter().map(|h| (h.id.clone(), h.display_name())).collect();
+            let hosts: Vec<(String, String)> = app.store.hosts.iter().filter(|h| !h.protocol.files_only()).map(|h| (h.id.clone(), h.display_name())).collect();
             let esc = widgets::modal(ctx, "fwd", 520.0, |ui| {
                 widgets::modal_title(ui, if *is_new { "New forwarding rule" } else { "Edit forwarding rule" });
                 widgets::label_row(ui, "Name", |ui| {
@@ -744,7 +795,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                         ui.add(egui::DragValue::new(&mut rule.dest_port).range(1..=65535));
                     });
                 }
-                ui.checkbox(&mut rule.with_terminal, "Start together with the host's first terminal tab");
+                crate::ui::widgets::check(ui, &mut rule.with_terminal, "Start together with the host's first terminal tab");
                 if rule.kind != ForwardKind::Remote && rule.bind_addr != "127.0.0.1" && rule.bind_addr != "localhost" {
                     widgets::note(ui, Icon::WARNING, p.warn, "Listening on an address other than 127.0.0.1 lets other computers on your network use this tunnel.");
                 }
@@ -912,6 +963,68 @@ fn link_jumps(store: &mut Store, host_id: &str, jumps: &[String], alias_ids: &[(
         h.jump = Some(last);
     }
     added
+}
+
+fn certificate_facts(ui: &mut egui::Ui, p: &Palette, c: &crate::files::certs::CertInfo) {
+    let day = |t: i64| crate::files::time::show(t).split(' ').next().unwrap_or_default().to_string();
+    egui::Grid::new("certificate").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
+        let names = c.names.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
+        for (k, v) in [("Issued to", c.subject.clone()), ("Names", names), ("Issued by", if c.self_signed() { "itself (self-signed)".into() } else { c.issuer.clone() }), ("Valid", format!("{} to {}", day(c.from), day(c.until)))] {
+            if !v.is_empty() {
+                ui.label(RichText::new(k).color(p.muted));
+                ui.add(egui::Label::new(v).wrap());
+                ui.end_row();
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(RichText::new("SHA-256 fingerprint").color(p.muted));
+    widgets::mono(ui, &c.fingerprint());
+}
+
+fn certificate_prompt(ctx: &egui::Context, p: &Palette, host: &str, port: u16, c: &crate::files::certs::CertProblem, verified: &mut bool, done: &mut Option<Answer>) {
+    widgets::modal(ctx, "prompt", 580.0, |ui| {
+        if let Some(old) = &c.changed_from {
+            egui::Frame::new().fill(p.danger).corner_radius(10).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(Icon::WARNING.with("THE SERVER'S CERTIFICATE HAS CHANGED")).font(semibold(17.0)).color(egui::Color32::WHITE));
+                ui.label(RichText::new("Someone could be intercepting this connection, or the certificate was renewed. HostForge has not signed in, and your password was not sent.").color(egui::Color32::WHITE));
+            });
+            ui.add_space(8.0);
+            widgets::para(ui, &format!("Server {host}:{port}"));
+            if c.public {
+                widgets::para(ui, "Windows trusts the new certificate: it was issued by a known authority for this name. That usually means the server got a proper certificate.");
+            }
+            ui.label(RichText::new("Trusted until now").color(p.muted));
+            widgets::mono(ui, &crate::files::certs::CertInfo { sha256: old.clone(), ..Default::default() }.fingerprint());
+            ui.add_space(4.0);
+        } else {
+            widgets::modal_title(ui, "Trust this server's certificate?");
+            widgets::para(ui, &format!("Windows cannot confirm that {host}:{port} is the real server. {} Continue only if you know this server uses such a certificate, and compare the fingerprint with its administrator.", c.reason));
+            ui.add_space(6.0);
+        }
+        certificate_facts(ui, p, &c.info);
+        ui.add_space(8.0);
+        let changed = c.changed_from.is_some();
+        if changed {
+            crate::ui::widgets::check(ui, verified, "I checked the new fingerprint with the server's administrator, and the change is expected");
+            ui.add_space(8.0);
+        }
+        ui.horizontal(|ui| {
+            if changed && widgets::danger_button(ui, "Accept the new certificate and connect", *verified).clicked() {
+                *done = Some(Answer::Yes);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !changed && widgets::primary_button(ui, "Trust and connect", true).clicked() {
+                    *done = Some(Answer::Yes);
+                }
+                let no = if changed { widgets::primary_button(ui, "Disconnect", true) } else { widgets::button(ui, "Cancel") };
+                if no.clicked() {
+                    *done = Some(Answer::No);
+                }
+            });
+        });
+    });
 }
 
 #[cfg(test)]

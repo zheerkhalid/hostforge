@@ -1,0 +1,15 @@
+{
+  "theme": "Dark",
+  "scheme": "auto",
+  "font": "Cascadia Mono",
+  "font_size": 17.0,
+  "copy_on_select": false,
+  "right_click_paste": false,
+  "scrollback": 4321,
+  "confirm_close": true,
+  "cursor_blink": true,
+  "auto_lock_minutes": 0,
+  "privacy": true,
+  "side_panel": true,
+  "welcomed": true
+}

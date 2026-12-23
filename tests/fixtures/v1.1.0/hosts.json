@@ -1,0 +1,59 @@
+{
+  "hosts": [
+    {
+      "id": "h-web",
+      "name": "web-01",
+      "group": "Production",
+      "tags": [
+        "prod",
+        "سێرڤەر"
+      ],
+      "color": 3,
+      "address": "203.0.113.10",
+      "port": 2222,
+      "username": "deploy",
+      "auth": "Password",
+      "key_id": null,
+      "jump": "h-jump",
+      "keepalive": 45,
+      "history": true,
+      "startup_command": "ls",
+      "notes": "invented",
+      "last_used": 0
+    },
+    {
+      "id": "h-jump",
+      "name": "jump",
+      "group": "",
+      "tags": [],
+      "color": null,
+      "address": "203.0.113.5",
+      "port": 22,
+      "username": "ops",
+      "auth": "Agent",
+      "key_id": null,
+      "jump": null,
+      "keepalive": 30,
+      "history": true,
+      "startup_command": "",
+      "notes": "",
+      "last_used": 0
+    }
+  ],
+  "forwards": [
+    {
+      "id": "f1",
+      "name": "db",
+      "host_id": "h-web",
+      "kind": "Local",
+      "bind_addr": "127.0.0.1",
+      "bind_port": 15432,
+      "dest_host": "10.0.0.5",
+      "dest_port": 5432,
+      "with_terminal": true
+    }
+  ],
+  "groups": [
+    "Production"
+  ]
+}

@@ -6,14 +6,14 @@
 
 ### Your servers, one double-click away.
 
-An SSH client and host manager for Windows, written in **Rust**.
-Save your servers once with their passwords or keys, open each one in a tab with a double-click, and work in a real terminal where vim, htop and nano behave. Every host keeps its own command history, so the command you ran last week is a click away. Files go over SFTP in the side panel, tunnels are one switch, and the keychain is encrypted on your PC.
+An SSH and file-transfer client for Windows, written in **Rust**.
+Save your servers once with their passwords or keys, open each one in a tab with a double-click, and work in a real terminal where vim, htop and nano behave. Every host keeps its own command history, so the command you ran last week is a click away. Move files over SFTP, FTPS or FTP in two panes with drag and drop, tunnels are one switch, and the keychain is encrypted on your PC.
 
 <p>
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-8B7CFF?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-9.0%20MB-5B45E8?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-11.9%20MB-5B45E8?style=for-the-badge" />
 </p>
 
 <p>
@@ -22,11 +22,12 @@ Save your servers once with their passwords or keys, open each one in a tab with
   <img alt="Keychain" src="https://img.shields.io/badge/keychain-DPAPI%20%2B%20Argon2id-10C98F?style=flat-square" />
   <img alt="Host keys" src="https://img.shields.io/badge/host%20keys-strict-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-89%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-171%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
 [**Features**](#-features) ·
+[**File transfer**](#-file-transfer) ·
 [**Screenshots**](#%EF%B8%8F-screenshots) ·
 [**Download**](#-download) ·
 [**Command line**](#%EF%B8%8F-command-line) ·
@@ -101,9 +102,9 @@ Save your servers once with their passwords or keys, open each one in a tab with
 </td>
 <td valign="top">
 
-### 📁 Files and tunnels
-- **SFTP panel** next to the terminal, over the same connection: browse, upload, download, rename, delete, new folder
-- **Drag files from Explorer** onto the window to upload them, with progress and Stop
+### 📁 Files, tunnels, import
+- **Two panes**, this PC and the server, in a tab of their own or beside the terminal, over **SFTP, FTPS** or **FTP**. More [below](#-file-transfer)
+- A small **SFTP side panel** next to the terminal, over the same connection
 - **Port forwarding**: local (`-L`), remote (`-R`) and dynamic (`-D`, a SOCKS5 proxy), started on their own or together with the host's terminal
 - **Import** from an OpenSSH `config` file or from PuTTY saved sessions, only when you click Import
 - **Encrypted backup**: everything in one password-protected file, restorable on another PC
@@ -111,6 +112,31 @@ Save your servers once with their passwords or keys, open each one in a tab with
 </td>
 </tr>
 </table>
+
+## 📂 File transfer
+
+<div align="center">
+<img src="docs/screenshots/files.png" alt="Two panes: this PC and the server, with the transfer queue" width="900" />
+</div>
+
+- **One hosts list for everything.** Each host has a protocol: SSH (with SFTP), FTPS or FTP. Passwords stay in the encrypted keychain, and every site reopens in the folders you last used
+- **Drag and drop** between the panes, from Explorer onto a server folder, and from the server to Explorer or the desktop. Ctrl+C and Ctrl+V work with Explorer too
+- **Transfer queue** with several connections per site, pause, resume, cancel, retry, reorder and speed limits. A broken connection is opened again and the file goes on where it stopped
+- **No half files**: transfers use a temporary name until they are complete, and keep the file's date
+- **Existing files**: HostForge shows both sizes and dates and asks, once or for all
+- **Compare and synchronise** two folders, with a preview where you untick what should not happen. Deleting is off unless you turn it on
+- **Edit on the server**: open a file in your editor, save, and it is uploaded. If somebody else changed it meanwhile, you are asked
+- New folder and file, rename, move, delete (never through links), permissions, properties, bookmarks, find by name, and a log for each connection
+- **FTPS certificates** are checked with Windows. An unknown one is shown with its fingerprint and trusted only by your choice; if it changes later, the connection stops. HostForge never switches to plain FTP by itself, and marks plain FTP as not encrypted
+
+| Key | | Key | |
+|---|---|---|---|
+| Tab | other pane | F2 | rename |
+| Enter, Backspace | open, up one folder | F3 | find by name |
+| F6 or Ctrl+Enter | copy to the other side | F4 | edit |
+| F5 | refresh | F7 | new folder |
+| Ctrl+L | type a path | Ctrl+F, Ctrl+H | filter, hidden files |
+| Alt+← → ↑ | back, forward, up | Del | delete |
 
 ## 🖼️ Screenshots
 
@@ -130,6 +156,22 @@ Save your servers once with their passwords or keys, open each one in a tab with
 <tr>
 <td align="center"><b>Files</b> over SFTP, next to the terminal</td>
 <td align="center"><b>A changed server key</b> stops the connection</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/files-conflict.png" alt="Question about an existing file" /></td>
+<td><img src="docs/screenshots/files-sync.png" alt="Preview before synchronising" /></td>
+</tr>
+<tr>
+<td align="center"><b>Existing files</b>: both sides, one question</td>
+<td align="center"><b>Synchronise</b> with a preview</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/files-beside.png" alt="Files beside the terminal" /></td>
+<td><img src="docs/screenshots/files-light.png" alt="Files, light theme" /></td>
+</tr>
+<tr>
+<td align="center"><b>Terminal and files</b> side by side</td>
+<td align="center"><b>Files</b> in the light theme</td>
 </tr>
 <tr>
 <td><img src="docs/screenshots/editor.png" alt="Host editor" /></td>
@@ -164,7 +206,7 @@ All screenshots are from `--demo` mode: the servers, addresses and keys are inve
 | File | What it is |
 |---|---|
 | [`HostForge-Setup.exe`](https://github.com/zheerkhalid/hostforge/releases/latest/download/HostForge-Setup.exe) | Installer for the current user. No administrator rights needed |
-| [`HostForge-1.1.0-portable-x64.zip`](https://github.com/zheerkhalid/hostforge/releases/latest) | Portable: unzip anywhere. Hosts, keychain and settings stay in the `data` folder next to the EXE |
+| [`HostForge-1.2.0-portable-x64.zip`](https://github.com/zheerkhalid/hostforge/releases/latest) | Portable: unzip anywhere. Hosts, keychain and settings stay in the `data` folder next to the EXE |
 | [`HostForge.exe`](https://github.com/zheerkhalid/hostforge/releases/latest/download/HostForge.exe) | The program on its own; data goes to `%APPDATA%\HostForge` |
 
 Windows 10 or 11, 64-bit. One EXE, nothing else to install.
@@ -174,12 +216,12 @@ Windows 10 or 11, 64-bit. One EXE, nothing else to install.
 ```text
 HostForge.exe                       open the window
 HostForge.exe --demo                invented servers; nothing is read or saved
-HostForge.exe --selftest            check encryption, keys, the terminal and SSH (against
-                                    a throwaway server on 127.0.0.1), then quit
+HostForge.exe --selftest            check encryption, keys, the terminal, SSH and FTP (against
+                                    throwaway servers on 127.0.0.1), then quit
 HostForge.exe --home                print the data folder
 HostForge.exe --version | --help
 HostForge.exe --demo --screenshot shot.png [--view hosts|terminal|split|sftp|editor|
-              keychain|snippets|forwarding|known-hosts|settings|hostkey|find|locked] [--light]
+              keychain|snippets|forwarding|known-hosts|settings|hostkey|find|locked|files|…] [--light]
 ```
 
 The `HOSTFORGE_HOME` variable runs HostForge from another data folder.
@@ -194,7 +236,10 @@ The `HOSTFORGE_HOME` variable runs HostForge from another data folder.
 - **Agent sign-in** asks Pageant first, then the Windows OpenSSH agent (`\\.\pipe\openssh-ssh-agent`). HostForge never sees those private keys.
 - **Algorithms**: Curve25519, ECDH and ML-KEM key exchange; AES-GCM, AES-CTR and ChaCha20-Poly1305 ciphers; Ed25519, ECDSA and RSA keys. Very old servers that offer only legacy algorithms may not connect.
 - **One window per data folder.** Starting HostForge again shows the window that is already open.
-- **Not included**: X11 forwarding, FIDO/U2F keys and sync between devices.
+- **Plain FTP sends the password and the files unencrypted.** Use it only when the server has nothing better.
+- **Old FTP servers tell little.** Without `MLSD` the times in a listing have no time zone or seconds, so comparing by time is less exact there. Some servers cannot resume, keep dates or change permissions; HostForge then leaves that out.
+- **Links to folders** are shown and can be opened, but folder transfers, synchronising and deleting do not go through them.
+- **Not included**: transfers straight from one server to another, FTP through a proxy, WebDAV, cloud storage, X11 forwarding, FIDO/U2F keys and sync between devices.
 - **Nothing is sent anywhere.** No telemetry and no update check. HostForge connects only to the servers you open.
 
 ## 🏗️ Build from source
@@ -207,7 +252,7 @@ cargo build --release
 cargo test
 ```
 
-`scripts\package.ps1` builds the EXE, the portable ZIP and the installer (with Inno Setup 6). The tests start their own SSH server on 127.0.0.1 (written with russh) and never touch your real servers, keys or `~/.ssh`. They cover password, keyboard-interactive and key sign-in (Ed25519 and RSA, with and without a passphrase), changed host keys, the shell and the vt100 screen, SFTP, local, remote and dynamic forwarding, one-time codes, jump hosts, and that the keychain and history on disk are encrypted.
+`scripts\package.ps1` builds the EXE, the portable ZIP and the installer (with Inno Setup 6). The tests start their own SSH, FTP and FTPS servers on 127.0.0.1 and never touch your real servers, keys or `~/.ssh`. They cover password, keyboard-interactive and key sign-in (Ed25519 and RSA, with and without a passphrase), changed host keys, the shell and the vt100 screen, SFTP, local, remote and dynamic forwarding, one-time codes, jump hosts, transfers over all protocols (broken connections, resume, conflicts, hostile file names, changed certificates), synchronising, data files of earlier versions, and that the keychain and history on disk are encrypted.
 
 The icon is drawn in code at build time. The C runtime is linked statically.
 

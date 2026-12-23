@@ -26,7 +26,7 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("hostforge-net").enable_all().build().expect("tokio runtime"))
+    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("hostforge-net").enable_all().build().expect("tokio runtime"))
 }
 
 /// One hop of a connection: a saved host plus the secrets the UI already has.
@@ -41,6 +41,8 @@ pub struct Target {
 pub enum Prompt {
     /// The server's key is not trusted yet (`changed` is None) or differs from the stored one.
     HostKey { host: String, port: u16, algorithm: String, fingerprint: String, changed: Option<Vec<(String, String)>> },
+    /// The TLS certificate of an FTPS server is not trusted, or differs from the one trusted before.
+    Certificate { host: String, port: u16, problem: Box<crate::files::certs::CertProblem> },
     /// The host has no user name saved.
     Username { label: String },
     Password { label: String, retry: bool },

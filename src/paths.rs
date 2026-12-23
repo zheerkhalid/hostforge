@@ -41,6 +41,16 @@ pub fn vault_file() -> PathBuf {
 pub fn known_hosts_file() -> PathBuf {
     data_dir().join("known_hosts")
 }
+pub fn certificates_file() -> PathBuf {
+    data_dir().join("certificates.json")
+}
+pub fn queue_file() -> PathBuf {
+    data_dir().join("transfers.json")
+}
+/// Copies of remote files that are open in an editor.
+pub fn edit_dir() -> PathBuf {
+    data_dir().join("edit")
+}
 
 /// Writes a file through a temporary file and a rename, so a crash never leaves half a file.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {

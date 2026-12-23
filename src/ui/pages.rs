@@ -193,8 +193,8 @@ pub fn snippets(app: &mut App, ui: &mut egui::Ui) {
 pub fn forwarding(app: &mut App, ui: &mut egui::Ui) {
     let p = pal(ui);
     widgets::page_header(ui, "Port forwarding", "Reach services through your servers (local), expose a port of this PC on a server (remote), or send a browser through a server (dynamic, SOCKS5).", |ui| {
-        if widgets::primary_button(ui, &Icon::ADD.with("New rule"), !app.store.hosts.is_empty()).clicked() {
-            let host_id = app.store.hosts.first().map(|h| h.id.clone()).unwrap_or_default();
+        if widgets::primary_button(ui, &Icon::ADD.with("New rule"), app.store.hosts.iter().any(|h| !h.protocol.files_only())).clicked() {
+            let host_id = app.store.hosts.iter().find(|h| !h.protocol.files_only()).map(|h| h.id.clone()).unwrap_or_default();
             app.dialog = Some(Dialog::ForwardEdit(Forward { host_id, ..Default::default() }, true));
         }
     });
@@ -300,16 +300,41 @@ pub fn forwarding(app: &mut App, ui: &mut egui::Ui) {
 
 pub fn known_hosts(app: &mut App, ui: &mut egui::Ui) {
     let p = pal(ui);
-    widgets::page_header(ui, "Known hosts", "Server keys you have trusted. HostForge keeps its own list and never reads or changes ~/.ssh/known_hosts.", |_| {});
+    widgets::page_header(ui, "Known hosts", "Server keys and certificates you have trusted. HostForge keeps its own list and never reads or changes ~/.ssh/known_hosts.", |_| {});
     widgets::note(ui, Icon::SHIELD, p.info, "On the first connection you are shown the server's fingerprint. If a server's key later changes, HostForge stops and warns you; it never accepts a changed key by itself. Remove an entry here only if you know why the key changed (for example, the server was reinstalled).");
     ui.add_space(10.0);
     let entries = app.known.lock().unwrap().entries.clone();
-    if entries.is_empty() {
+    let pins = app.files.certs.lock().unwrap().pins.clone();
+    if entries.is_empty() && pins.is_empty() {
         widgets::empty_state(ui, Icon::SHIELD, "No trusted servers yet", "They appear here after your first connection to each server.");
         return;
     }
     let mut remove = None;
+    let mut remove_pin = None;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        for (i, c) in pins.iter().enumerate() {
+            widgets::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            let name = if app.settings.privacy { "••••••".to_string() } else { format!("{}:{}", c.host, c.port) };
+                            ui.label(RichText::new(name).font(semibold(14.5)));
+                            widgets::tag(ui, "FTPS certificate");
+                        });
+                        ui.label(RichText::new(crate::files::certs::show_fingerprint(&c.sha256)).monospace().size(12.5).color(p.muted));
+                        if !c.subject.is_empty() && !app.settings.privacy {
+                            widgets::small(ui, &c.subject);
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if widgets::icon_button(ui, Icon::DELETE, "Remove (you will be asked again on the next connection)").clicked() {
+                            remove_pin = Some(i);
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
         for (i, e) in entries.iter().enumerate() {
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -341,6 +366,12 @@ pub fn known_hosts(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(6.0);
         }
     });
+    if let Some(i) = remove_pin {
+        let r = app.files.certs.lock().unwrap().remove(i);
+        if let Err(e) = r {
+            app.toast(ui.ctx(), e, true);
+        }
+    }
     if let Some(i) = remove {
         let r = app.known.lock().unwrap().remove(i);
         if let Err(e) = r {
@@ -403,27 +434,62 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
         widgets::section(ui, "Terminal");
         widgets::card(ui, |ui| {
             widgets::setting_row(ui, "Copy on select", "Selected text goes to the clipboard at once.", |ui| {
-                changed |= ui.checkbox(&mut app.settings.copy_on_select, "").changed();
+                changed |= crate::ui::widgets::check(ui, &mut app.settings.copy_on_select, "").changed();
             });
             widgets::setting_row(ui, "Right click pastes", "Like PuTTY. When off, right click opens a menu.", |ui| {
-                changed |= ui.checkbox(&mut app.settings.right_click_paste, "").changed();
+                changed |= crate::ui::widgets::check(ui, &mut app.settings.right_click_paste, "").changed();
             });
             widgets::setting_row(ui, "Blinking cursor", "", |ui| {
-                changed |= ui.checkbox(&mut app.settings.cursor_blink, "").changed();
+                changed |= crate::ui::widgets::check(ui, &mut app.settings.cursor_blink, "").changed();
             });
             widgets::setting_row(ui, "Scrollback", "Lines kept above the screen in each tab (new tabs).", |ui| {
                 changed |= ui.add(egui::DragValue::new(&mut app.settings.scrollback).range(500..=crate::term::MAX_SCROLLBACK).speed(100.0).suffix(" lines")).changed();
             });
             widgets::setting_row(ui, "Ask before closing connected tabs", "Also asks when you close the window while servers are connected.", |ui| {
-                changed |= ui.checkbox(&mut app.settings.confirm_close, "").changed();
+                changed |= crate::ui::widgets::check(ui, &mut app.settings.confirm_close, "").changed();
             });
-            widgets::small(ui, "Shortcuts: Ctrl+C copies when text is selected (otherwise it interrupts) · Ctrl+V pastes · Shift+PgUp/PgDn scroll · Ctrl+Tab next tab · Ctrl+Shift+T new tab · Ctrl+Shift+W close · Ctrl+Shift+D split · Ctrl+Shift+F find · Ctrl+Shift+R reconnect · Ctrl+Shift+B side panel.");
+            widgets::small(ui, "Shortcuts: Ctrl+C copies when text is selected (otherwise it interrupts) · Ctrl+V pastes · Shift+PgUp/PgDn scroll · Ctrl+Tab next tab · Ctrl+Shift+T new tab · Ctrl+Shift+W close · Ctrl+Shift+D split · Ctrl+Shift+F find · Ctrl+Shift+R reconnect · Ctrl+Shift+B side panel · Ctrl+Shift+O files beside the terminal.");
+        });
+        ui.add_space(8.0);
+        widgets::section(ui, "Files and transfers");
+        if app.demo_down {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
+        }
+        widgets::card(ui, |ui| {
+            let mut limits = false;
+            widgets::setting_row(ui, "Transfers at the same time", "For one server (a host can have its own number) and for all together. Many servers allow only a few connections.", |ui| {
+                limits |= ui.add(egui::DragValue::new(&mut app.settings.transfers_total).range(1..=32).suffix(" in all")).changed();
+                limits |= ui.add(egui::DragValue::new(&mut app.settings.transfers_per_site).range(1..=16).suffix(" per server")).changed();
+            });
+            widgets::setting_row(ui, "Speed limit", "0 = no limit.", |ui| {
+                limits |= ui.add(egui::DragValue::new(&mut app.settings.limit_down).range(0..=1_000_000).speed(16).prefix("↓ ").suffix(" KB/s")).changed();
+                limits |= ui.add(egui::DragValue::new(&mut app.settings.limit_up).range(0..=1_000_000).speed(16).prefix("↑ ").suffix(" KB/s")).changed();
+            });
+            widgets::setting_row(ui, "Editor for server files", "The changed file is uploaded when you save it. Empty: the program Windows uses for that kind of file.", |ui| {
+                if widgets::button(ui, "Choose…").clicked() && !app.demo {
+                    if let Some(f) = rfd::FileDialog::new().set_title("Choose an editor").add_filter("Programs", &["exe"]).pick_file() {
+                        app.settings.editor = f.display().to_string();
+                        changed = true;
+                    }
+                }
+                changed |= widgets::text_field(ui, &mut app.settings.editor, "Windows default", 200.0).changed();
+            });
+            widgets::setting_row(ui, "Show hidden files", "In new Files tabs. Ctrl+H switches.", |ui| {
+                changed |= crate::ui::widgets::check(ui, &mut app.settings.files_hidden, "").changed();
+            });
+            widgets::setting_row(ui, "Notice when transfers are finished", "", |ui| {
+                changed |= crate::ui::widgets::check(ui, &mut app.settings.transfer_notice, "").changed();
+            });
+            if limits {
+                app.apply_limits();
+                changed = true;
+            }
         });
         ui.add_space(8.0);
         widgets::section(ui, "Privacy and security");
         widgets::card(ui, |ui| {
             widgets::setting_row(ui, "Hide addresses", "Hide user names and addresses in the host list, for screen sharing.", |ui| {
-                changed |= ui.checkbox(&mut app.settings.privacy, "").changed();
+                changed |= crate::ui::widgets::check(ui, &mut app.settings.privacy, "").changed();
             });
             let master = app.vault.as_ref().is_some_and(|v| v.has_master_password());
             widgets::setting_row(ui, "Master password", if master { "On. The keychain needs it at every start." } else { "Off. The keychain is protected by your Windows account (DPAPI)." }, |ui| {
@@ -473,7 +539,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                 ui.add(egui::Image::new(&logo).fit_to_exact_size(vec2(48.0, 48.0)));
                 ui.vertical(|ui| {
                     ui.label(RichText::new(format!("HostForge {}", env!("CARGO_PKG_VERSION"))).font(semibold(16.0)));
-                    ui.label(RichText::new("SSH client and host manager for Windows. By Zheer Khalid · zheer.dev · MIT licence. No telemetry: HostForge only connects to the servers you open.").color(p.muted));
+                    ui.label(RichText::new("SSH and file-transfer client for Windows. By Zheer Khalid · zheer.dev · MIT licence. No telemetry: HostForge only connects to the servers you open.").color(p.muted));
                     ui.hyperlink_to("github.com/zheerkhalid/hostforge", "https://github.com/zheerkhalid/hostforge");
                 });
             });

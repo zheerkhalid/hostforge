@@ -30,7 +30,75 @@ pub struct Palette {
     pub info: Color32,
 }
 
+static CONTRAST: std::sync::RwLock<Option<Palette>> = std::sync::RwLock::new(None);
+
+/// Windows is set to a contrast theme.
+#[cfg(windows)]
+pub fn system_contrast() -> bool {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    let mut h = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let ok = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, h.cbSize, Some(&mut h as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    ok.is_ok() && h.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+#[cfg(not(windows))]
+pub fn system_contrast() -> bool {
+    false
+}
+
+/// Uses the colours of the Windows contrast theme (or a fixed black one when
+/// Windows has none turned on).
+pub fn set_contrast(on: bool) {
+    #[cfg(windows)]
+    let colour = |i: windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX, other: Color32| {
+        if !system_contrast() {
+            return other;
+        }
+        let c = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(i) };
+        Color32::from_rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8)
+    };
+    #[cfg(windows)]
+    let p = {
+        use windows::Win32::Graphics::Gdi::{COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT};
+        let bg = colour(COLOR_WINDOW, Color32::BLACK);
+        let text = colour(COLOR_WINDOWTEXT, Color32::WHITE);
+        let accent = colour(COLOR_HIGHLIGHT, Color32::from_rgb(0x1a, 0xeb, 0xff));
+        let dark = bg.intensity() < 0.5;
+        let strong = |d: Color32, l: Color32| if dark { d } else { l };
+        // Selected rows: a tint of the highlight colour that text stays readable on.
+        let selected = bg.lerp_to_gamma(accent, 0.35);
+        Palette {
+            dark,
+            bg,
+            rail: bg,
+            card: bg,
+            hover: bg.lerp_to_gamma(text, 0.18),
+            selected,
+            border: text,
+            text,
+            muted: text,
+            faint: colour(COLOR_GRAYTEXT, Color32::from_rgb(0xc8, 0xc8, 0xc8)),
+            accent,
+            on_accent: colour(COLOR_HIGHLIGHTTEXT, Color32::BLACK),
+            danger: strong(Color32::from_rgb(0xff, 0x7a, 0x70), Color32::from_rgb(0xa8, 0, 0)),
+            warn: strong(Color32::from_rgb(0xff, 0xff, 0x00), Color32::from_rgb(0x7a, 0x4a, 0)),
+            ok: strong(Color32::from_rgb(0x3f, 0xf2, 0x3f), Color32::from_rgb(0, 0x64, 0)),
+            info: accent,
+        }
+    };
+    #[cfg(not(windows))]
+    let p = palette(true);
+    *CONTRAST.write().unwrap() = on.then_some(p);
+}
+
+pub fn contrast() -> bool {
+    CONTRAST.read().unwrap().is_some()
+}
+
 pub fn palette(dark: bool) -> Palette {
+    if let Some(p) = *CONTRAST.read().unwrap() {
+        return p;
+    }
     if dark {
         Palette {
             dark,
@@ -86,6 +154,9 @@ fn visuals(dark: bool) -> Visuals {
     v.panel_fill = p.bg;
     v.window_fill = p.card;
     v.extreme_bg_color = if dark { Color32::from_rgb(0x0b, 0x0d, 0x14) } else { Color32::WHITE };
+    if contrast() {
+        v.extreme_bg_color = p.bg;
+    }
     v.faint_bg_color = p.hover;
     v.window_stroke = Stroke::new(1.0_f32, p.border);
     v.window_corner_radius = CornerRadius::same(14);
@@ -94,6 +165,9 @@ fn visuals(dark: bool) -> Visuals {
     v.weak_text_color = Some(p.faint);
     v.hyperlink_color = p.accent;
     v.selection.bg_fill = if dark { Color32::from_rgb(0x3b, 0x33, 0x8a) } else { Color32::from_rgb(0xd4, 0xcc, 0xff) };
+    if contrast() {
+        v.selection.bg_fill = p.selected;
+    }
     v.selection.stroke = Stroke::new(1.0_f32, p.accent);
     v.warn_fg_color = p.warn;
     v.error_fg_color = p.danger;
@@ -249,6 +323,15 @@ pub fn install(ctx: &egui::Context) -> TermFonts {
 }
 
 pub fn apply_choice(ctx: &egui::Context, choice: ThemeChoice) {
+    for (t, dark) in [(Theme::Dark, true), (Theme::Light, false)] {
+        let mut v = visuals(dark);
+        v.indent_has_left_vline = false;
+        ctx.set_visuals_of(t, v);
+    }
+    if contrast() {
+        ctx.set_theme(if palette(true).dark { ThemePreference::Dark } else { ThemePreference::Light });
+        return;
+    }
     ctx.set_theme(match choice {
         ThemeChoice::Dark => ThemePreference::Dark,
         ThemeChoice::Light => ThemePreference::Light,
@@ -266,7 +349,7 @@ impl Icon {
     pub const SETTINGS: Icon = Icon("\u{E713}");
     pub const DELETE: Icon = Icon("\u{E74D}");
     pub const REFRESH: Icon = Icon("\u{E72C}");
-    pub const FOLDER: Icon = Icon("\u{E8B7}");
+    pub const FOLDER: Icon = Icon("\u{F12B}");
     pub const HISTORY: Icon = Icon("\u{E81C}");
     pub const WARNING: Icon = Icon("\u{E7BA}");
     pub const INFO: Icon = Icon("\u{E946}");
@@ -274,6 +357,17 @@ impl Icon {
     pub const CHECK: Icon = Icon("\u{E73E}");
     pub const CLOSE: Icon = Icon("\u{E711}");
     pub const CHEVRON_RIGHT: Icon = Icon("\u{E76C}");
+    pub const CHEVRON_UP: Icon = Icon("\u{E70E}");
+    pub const BACK: Icon = Icon("\u{E72B}");
+    pub const FORWARD: Icon = Icon("\u{E72A}");
+    pub const STAR: Icon = Icon("\u{E734}");
+    pub const STAR_ON: Icon = Icon("\u{E735}");
+    pub const PAUSE: Icon = Icon("\u{E769}");
+    pub const DRIVE: Icon = Icon("\u{EDA2}");
+    pub const PC: Icon = Icon("\u{E7F4}");
+    pub const SYNC: Icon = Icon("\u{E895}");
+    pub const SPEED: Icon = Icon("\u{EC4A}");
+    pub const PASTE: Icon = Icon("\u{E77F}");
     pub const CHEVRON_DOWN: Icon = Icon("\u{E70D}");
     pub const DOCUMENT: Icon = Icon("\u{E8A5}");
     pub const LINK: Icon = Icon("\u{E71B}");

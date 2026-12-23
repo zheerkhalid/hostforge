@@ -1,6 +1,6 @@
 [package]
 name = "hostforge"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "HostForge - SSH client and host manager for Windows: saved hosts, encrypted keychain, tabs, command history, SFTP and port forwarding"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -27,8 +27,19 @@ serde_json = "1"
 rfd = { version = "0.15", default-features = false }
 # SSH: pure Rust, ring crypto backend (no OpenSSL, no CMake).
 russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
-russh-sftp = "4"
+# raw-string: file names as the bytes the server sent, also when they are not UTF-8.
+russh-sftp = { version = "4", features = ["raw-string"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "fs"] }
+# FTPS: TLS with the same ring backend, certificates checked by Windows.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-platform-verifier = "0.7"
+ring = "0.17"
+socket2 = "0.6"
+# File names of FTP servers that do not speak UTF-8.
+encoding_rs = "0.8"
+# Site lists of other programs (read only when the user picks the file).
+roxmltree = "0.20"
 rand = "0.10"
 # Terminal emulation core (VT100 / xterm parsing, scrollback, alternate screen, mouse modes).
 vt100 = "0.18"
@@ -43,9 +54,13 @@ winreg = "0.52"
 # The window handle, for screenshots of HostForge's own window.
 raw-window-handle = "0.6"
 
+# Needed by the code that windows' `implement` generates (dragging files to Explorer).
+windows-core = "0.58"
+
 [dependencies.windows]
 version = "0.58"
 features = [
+    "implement",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
@@ -55,6 +70,17 @@ features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_Marshal",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Time",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ]
 
@@ -77,3 +103,5 @@ opt-level = 2
 
 [dev-dependencies]
 vt100 = "0.18"
+# Certificates for the FTPS test servers.
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

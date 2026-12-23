@@ -3,8 +3,10 @@
 mod app;
 mod demo;
 mod dialogs;
+mod files;
 mod hosts;
 mod pages;
+mod rtl;
 mod side;
 pub mod terminal;
 mod theme;

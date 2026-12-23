@@ -185,3 +185,19 @@ pub fn small(ui: &mut Ui, text: &str) {
     let p = pal(ui);
     ui.label(RichText::new(text).font(regular(12.0)).color(p.muted));
 }
+
+/// A square check box: a round one would look like one of several choices.
+pub fn check<'a>(ui: &mut Ui, on: &'a mut bool, text: impl egui::IntoAtoms<'a>) -> Response {
+    ui.scope(|ui| {
+        square(ui);
+        ui.checkbox(on, text)
+    })
+    .inner
+}
+
+pub fn square(ui: &mut Ui) {
+    let w = &mut ui.visuals_mut().widgets;
+    for v in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        v.corner_radius = 4.into();
+    }
+}

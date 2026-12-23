@@ -7,6 +7,7 @@ pub mod backup;
 pub mod clip;
 pub mod crypto;
 pub mod dpapi;
+pub mod files;
 pub mod history;
 pub mod import;
 pub mod keys;

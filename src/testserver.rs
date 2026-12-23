@@ -38,11 +38,21 @@ pub struct Config {
     pub refuse_shell: bool,
     /// An accepted key is only the first step: a one-time code is asked next.
     pub code_after_key: bool,
+    /// Permissions set and links made on the served folder. Links are not real
+    /// ones: making those needs special rights on Windows.
+    pub shared: Arc<FsShared>,
+}
+
+#[derive(Default)]
+pub struct FsShared {
+    pub modes: Mutex<HashMap<PathBuf, u32>>,
+    /// `/path` → target.
+    pub links: Mutex<HashMap<String, String>>,
 }
 
 impl Config {
     pub fn new(root: PathBuf) -> Config {
-        Config { host_key: PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key"), authorized: vec![], root, keyboard_interactive_only: false, hostile_names: false, window_size: None, refuse_shell: false, code_after_key: false }
+        Config { host_key: PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key"), authorized: vec![], root, keyboard_interactive_only: false, hostile_names: false, window_size: None, refuse_shell: false, code_after_key: false, shared: Default::default() }
     }
 }
 
@@ -299,7 +309,7 @@ impl server::Handler for Conn {
         match (name, channel) {
             ("sftp", Some(channel)) => {
                 let _ = session.channel_success(ch);
-                let sftp = SftpFs { root: self.cfg.root.clone(), handles: HashMap::new(), next: 0, hostile: self.cfg.hostile_names };
+                let sftp = SftpFs { root: self.cfg.root.clone(), handles: HashMap::new(), next: 0, hostile: self.cfg.hostile_names, shared: self.cfg.shared.clone() };
                 tokio::spawn(russh_sftp::server::run(channel.into_stream(), sftp));
             }
             _ => {
@@ -374,6 +384,10 @@ impl Proxy {
     pub fn cut(&self) {
         let _ = self.cut.send(true);
     }
+    /// The network is back.
+    pub fn mend(&self) {
+        let _ = self.cut.send(false);
+    }
 }
 
 pub async fn cuttable_proxy(to: u16) -> std::io::Result<Proxy> {
@@ -406,7 +420,7 @@ pub async fn cuttable_proxy(to: u16) -> std::io::Result<Proxy> {
 
 enum Open {
     File(std::fs::File),
-    Dir(Option<Vec<File>>),
+    Dir(Vec<File>),
 }
 
 struct SftpFs {
@@ -414,6 +428,7 @@ struct SftpFs {
     handles: HashMap<Vec<u8>, Open>,
     next: u64,
     hostile: bool,
+    shared: Arc<FsShared>,
 }
 
 fn ok(id: u32) -> Status {
@@ -438,8 +453,46 @@ fn attrs_of(meta: &std::fs::Metadata) -> FileAttributes {
 }
 
 impl SftpFs {
-    fn path(&self, p: &SftpString) -> Result<PathBuf, StatusCode> {
+    /// Follows the virtual links in a path; the last part only if asked to.
+    fn real(&self, p: &SftpString, last: bool) -> String {
+        let links = self.shared.links.lock().unwrap();
         let s = String::from_utf8_lossy(p.as_bytes()).to_string();
+        let parts: Vec<&str> = s.split('/').filter(|x| !x.is_empty()).collect();
+        let mut out = String::new();
+        for (i, x) in parts.iter().enumerate() {
+            let here = format!("{out}/{x}");
+            out = match links.get(&here) {
+                Some(t) if (last || i + 1 < parts.len()) && t.starts_with('/') => t.clone(),
+                Some(t) if last || i + 1 < parts.len() => format!("{out}/{t}"),
+                _ => here,
+            };
+        }
+        out
+    }
+    /// The link itself, if the path names one.
+    fn link(&self, p: &SftpString) -> Option<(String, String)> {
+        let at = self.real(p, false);
+        self.shared.links.lock().unwrap().get(&at).cloned().map(|t| (at, t))
+    }
+    fn attrs(&self, p: &Path, m: &std::fs::Metadata) -> FileAttributes {
+        let mut a = attrs_of(m);
+        if let Some(mode) = self.shared.modes.lock().unwrap().get(p) {
+            a.permissions = Some(a.permissions.unwrap_or(0) & !0o7777 | mode);
+        }
+        a
+    }
+    fn set(&self, p: &Path, a: &FileAttributes) -> Result<(), StatusCode> {
+        if let Some(mode) = a.permissions {
+            self.shared.modes.lock().unwrap().insert(p.to_path_buf(), mode & 0o7777);
+        }
+        if let (Some(t), true) = (a.mtime, p.is_file()) {
+            let f = std::fs::OpenOptions::new().write(true).open(p).map_err(io_code)?;
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64)).map_err(io_code)?;
+        }
+        Ok(())
+    }
+    fn path(&self, p: &SftpString) -> Result<PathBuf, StatusCode> {
+        let s = self.real(p, true);
         let mut out = self.root.clone();
         for part in s.split(['/', '\\']) {
             match part {
@@ -529,7 +582,13 @@ impl russh_sftp::server::Handler for SftpFs {
         let mut files = Vec::new();
         for e in std::fs::read_dir(&p).map_err(io_code)?.flatten() {
             if let Ok(m) = e.metadata() {
-                files.push(File::new(e.file_name().to_string_lossy().to_string(), attrs_of(&m)));
+                files.push(File::new(e.file_name().to_string_lossy().to_string(), self.attrs(&e.path(), &m)));
+            }
+        }
+        let dir = self.real(&path, true);
+        for (k, t) in self.shared.links.lock().unwrap().iter() {
+            if let Some(n) = k.strip_prefix(&dir).map(|r| r.trim_start_matches('/')).filter(|n| !n.is_empty() && !n.contains('/')) {
+                files.push(File::new(n.to_string(), FileAttributes { size: Some(t.len() as u64), permissions: Some(0o120777), ..Default::default() }));
             }
         }
         if self.hostile {
@@ -538,25 +597,33 @@ impl russh_sftp::server::Handler for SftpFs {
                 files.push(File::new(name.to_string(), attrs));
             }
         }
-        Ok(Handle { id, handle: self.handle(Open::Dir(Some(files))) })
+        Ok(Handle { id, handle: self.handle(Open::Dir(files)) })
     }
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         match self.handles.get_mut(handle.as_bytes()) {
-            Some(Open::Dir(files)) => match files.take() {
-                Some(f) if !f.is_empty() => Ok(Name { id, files: f }),
-                _ => Err(StatusCode::Eof),
-            },
+            // In portions, like real servers.
+            Some(Open::Dir(files)) if files.is_empty() => Err(StatusCode::Eof),
+            Some(Open::Dir(files)) => Ok(Name { id, files: files.drain(..files.len().min(100)).collect() }),
             _ => Err(StatusCode::Failure),
         }
     }
 
     async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        let m = std::fs::metadata(self.path(&path)?).map_err(io_code)?;
-        Ok(Attrs { id, attrs: attrs_of(&m) })
+        let p = self.path(&path)?;
+        let m = std::fs::metadata(&p).map_err(io_code)?;
+        Ok(Attrs { id, attrs: self.attrs(&p, &m) })
+    }
+
+    async fn readlink(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
+        let (_, t) = self.link(&path).ok_or(StatusCode::NoSuchFile)?;
+        Ok(Name { id, files: vec![File::dummy(t)] })
     }
 
     async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        if let Some((_, t)) = self.link(&path) {
+            return Ok(Attrs { id, attrs: FileAttributes { size: Some(t.len() as u64), permissions: Some(0o120777), ..Default::default() } });
+        }
         self.stat(id, path).await
     }
 
@@ -566,7 +633,8 @@ impl russh_sftp::server::Handler for SftpFs {
         Ok(Attrs { id, attrs: attrs_of(&m) })
     }
 
-    async fn setstat(&mut self, id: u32, _path: SftpString, _attrs: FileAttributes) -> Result<Status, Self::Error> {
+    async fn setstat(&mut self, id: u32, path: SftpString, attrs: FileAttributes) -> Result<Status, Self::Error> {
+        self.set(&self.path(&path)?, &attrs)?;
         Ok(ok(id))
     }
 
@@ -575,6 +643,10 @@ impl russh_sftp::server::Handler for SftpFs {
     }
 
     async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+        if let Some((k, _)) = self.link(&filename) {
+            self.shared.links.lock().unwrap().remove(&k);
+            return Ok(ok(id));
+        }
         std::fs::remove_file(self.path(&filename)?).map_err(io_code)?;
         Ok(ok(id))
     }
@@ -585,6 +657,9 @@ impl russh_sftp::server::Handler for SftpFs {
     }
 
     async fn rmdir(&mut self, id: u32, path: SftpString) -> Result<Status, Self::Error> {
+        if self.link(&path).is_some() {
+            return Err(StatusCode::Failure);
+        }
         std::fs::remove_dir(self.path(&path)?).map_err(io_code)?;
         Ok(ok(id))
     }

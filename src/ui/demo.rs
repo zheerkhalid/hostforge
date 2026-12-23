@@ -2,7 +2,7 @@
 //! network or the disk. Addresses are from the documentation ranges
 //! (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) and `.example` names.
 
-use crate::model::{AuthMethod, Forward, ForwardKind, Host, Store};
+use crate::model::{AuthMethod, Forward, ForwardKind, Host, Protocol, Store};
 use crate::term::Term;
 use crate::vault::{KeyEntry, Snippet, VaultData};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,13 @@ pub fn store() -> Store {
         host("nas", "home-nas", "Home", "nas.home.example", "admin", AuthMethod::Password, &["home"], Some(4)),
         host("pi", "raspberry-pi", "Home", "pi.home.example", "pi", AuthMethod::Key, &["home", "arm"], Some(7)),
     ];
+    let mut shop = host("shop", "shop-uploads", "Hosting", "ftp.shop.example", "webmaster", AuthMethod::Password, &["ftps"], Some(2));
+    shop.protocol = Protocol::FtpsExplicit;
+    shop.port = 21;
+    let mut old = host("scanner", "office-scanner", "Hosting", "192.0.2.80", "scan", AuthMethod::Password, &["ftp"], None);
+    old.protocol = Protocol::Ftp;
+    old.port = 21;
+    hosts.extend([shop, old]);
     hosts[3].jump = Some("bastion".into());
     hosts[3].port = 22;
     hosts[5].port = 2222;
@@ -44,7 +51,7 @@ pub fn store() -> Store {
             Forward { id: "f2".into(), name: "Grafana".into(), host_id: "web1".into(), kind: ForwardKind::Local, bind_addr: "127.0.0.1".into(), bind_port: 3000, dest_host: "10.20.0.30".into(), dest_port: 3000, with_terminal: true },
             Forward { id: "f3".into(), name: "Webhook tunnel".into(), host_id: "stage".into(), kind: ForwardKind::Remote, bind_addr: "127.0.0.1".into(), bind_port: 9000, dest_host: "127.0.0.1".into(), dest_port: 8080, with_terminal: false },
         ],
-        groups: vec!["Production".into(), "Staging".into(), "Home".into()],
+        groups: vec!["Production".into(), "Staging".into(), "Home".into(), "Hosting".into()],
     }
 }
 

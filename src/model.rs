@@ -30,6 +30,72 @@ impl AuthMethod {
     }
 }
 
+/// How HostForge talks to a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Protocol {
+    /// Terminal, SFTP files and port forwarding.
+    #[default]
+    Ssh,
+    /// Files only, encrypted after `AUTH TLS`.
+    FtpsExplicit,
+    /// Files only, encrypted from the first byte.
+    FtpsImplicit,
+    /// Files only, nothing encrypted.
+    Ftp,
+}
+
+impl Protocol {
+    pub const ALL: [Protocol; 4] = [Protocol::Ssh, Protocol::FtpsExplicit, Protocol::FtpsImplicit, Protocol::Ftp];
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Ssh => "SSH and SFTP",
+            Protocol::FtpsExplicit => "FTPS (FTP over TLS)",
+            Protocol::FtpsImplicit => "FTPS, implicit (older)",
+            Protocol::Ftp => "FTP, not encrypted",
+        }
+    }
+    pub fn default_port(self) -> u16 {
+        match self {
+            Protocol::Ssh => 22,
+            Protocol::FtpsImplicit => 990,
+            _ => 21,
+        }
+    }
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Protocol::Ssh => "sftp",
+            Protocol::FtpsExplicit => "ftpes",
+            Protocol::FtpsImplicit => "ftps",
+            Protocol::Ftp => "ftp",
+        }
+    }
+    /// No terminal, no port forwarding, no jump hosts.
+    pub fn files_only(self) -> bool {
+        self != Protocol::Ssh
+    }
+}
+
+/// What the Files view keeps for a host. No secrets.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SiteFiles {
+    /// Where to start; empty: the folder used last.
+    pub local_dir: String,
+    pub remote_dir: String,
+    pub last_local: String,
+    pub last_remote: String,
+    /// Remote folders kept by the user.
+    pub bookmarks: Vec<String>,
+    pub local_bookmarks: Vec<String>,
+    /// Encoding of names on servers without UTF-8 (see `files::encoding`).
+    pub encoding: String,
+    /// The server opens the data connections (rarely needed).
+    pub active: bool,
+    pub anonymous: bool,
+    /// Transfers at the same time; 0 = the general setting.
+    pub transfers: u32,
+}
+
 /// Colour labels for hosts and tabs.
 pub const LABELS: [(&str, [u8; 3]); 8] = [
     ("Red", [0xef, 0x44, 0x44]),
@@ -67,6 +133,8 @@ pub struct Host {
     pub startup_command: String,
     pub notes: String,
     pub last_used: i64,
+    pub protocol: Protocol,
+    pub files: SiteFiles,
 }
 
 impl Default for Host {
@@ -88,6 +156,8 @@ impl Default for Host {
             startup_command: String::new(),
             notes: String::new(),
             last_used: 0,
+            protocol: Protocol::Ssh,
+            files: SiteFiles::default(),
         }
     }
 }
@@ -102,7 +172,7 @@ impl Host {
     }
     pub fn target(&self) -> String {
         let user = if self.username.is_empty() { String::new() } else { format!("{}@", self.username) };
-        if self.port == 22 {
+        if self.port == self.protocol.default_port() {
             format!("{user}{}", self.address)
         } else {
             format!("{user}{}:{}", self.address, self.port)
@@ -307,6 +377,16 @@ pub struct Settings {
     pub privacy: bool,
     pub side_panel: bool,
     pub welcomed: bool,
+    /// Transfers at the same time per site, and altogether.
+    pub transfers_per_site: u32,
+    pub transfers_total: u32,
+    /// KB per second; 0 = no limit.
+    pub limit_up: u32,
+    pub limit_down: u32,
+    /// Program for editing remote files; empty: what Windows opens them with.
+    pub editor: String,
+    pub files_hidden: bool,
+    pub transfer_notice: bool,
 }
 
 impl Default for Settings {
@@ -325,6 +405,13 @@ impl Default for Settings {
             privacy: false,
             side_panel: true,
             welcomed: false,
+            transfers_per_site: 3,
+            transfers_total: 6,
+            limit_up: 0,
+            limit_down: 0,
+            editor: String::new(),
+            files_hidden: false,
+            transfer_notice: true,
         }
     }
 }
@@ -341,6 +428,8 @@ impl Settings {
     /// Keeps hand-edited values in the ranges the Settings page allows.
     pub fn sanitize(&mut self) {
         self.scrollback = self.scrollback.clamp(500, crate::term::MAX_SCROLLBACK);
+        self.transfers_per_site = self.transfers_per_site.clamp(1, 10);
+        self.transfers_total = self.transfers_total.clamp(1, 20);
         if !self.font_size.is_finite() {
             self.font_size = 14.0;
         }

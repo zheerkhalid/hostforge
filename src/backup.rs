@@ -20,6 +20,8 @@ pub struct Backup {
     pub settings: Settings,
     pub vault: VaultData,
     pub known_hosts: String,
+    /// Certificates of FTPS servers the user chose to trust.
+    pub certificates: Vec<crate::files::certs::Pin>,
 }
 
 pub fn export(b: &Backup, password: &str, kdf: KdfParams) -> Result<Vec<u8>, String> {

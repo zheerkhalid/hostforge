@@ -21,6 +21,11 @@ shot editor editor
 shot keychain keychain
 shot forwarding forwarding
 shot settings settings
+shot files files
+shot files-conflict files-conflict
+shot files-sync files-sync
+shot files-beside files-beside
+shot files-light files --light
 shot hosts-light hosts --light
 shot terminal-light history --light
 shot keychain-light keychain --light
