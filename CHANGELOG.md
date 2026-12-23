@@ -4,6 +4,58 @@ All notable changes to HostForge are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-23
+
+### Added
+
+- **Find in the terminal** (Ctrl+Shift+F, or the right-click menu): searches the scrollback and
+  the screen, marks every match, and steps through them with Enter and Shift+Enter.
+- **Dynamic port forwarding** (`-D`): a SOCKS5 proxy on this PC, so a browser or another program
+  can go out through a server. Host names are looked up by the server.
+- **Two-step sign-in with a key or the SSH agent**: when the server wants a one-time code (or a
+  password) after the key, HostForge asks for it. Before, it said the key was refused.
+- A connection without a saved user name now asks for one instead of failing.
+
+### Fixed
+
+- A big paste could freeze a tab for good, when the program on the server printed output while the
+  paste was still being sent.
+- The first-connection question had to be answered within 30 seconds, or the connection failed
+  behind it. The time you need to compare the fingerprint no longer counts.
+- A keychain that cannot be opened (damaged, moved to another PC or Windows account, or a forgotten
+  master password) left you at a locked window without a way on. You can now start with an empty
+  keychain; the old file is kept, and so are your hosts.
+- Starting HostForge twice opened two windows that overwrote each other's hosts, passwords and
+  history. The second start now shows the window that is already open.
+- Closing the window while servers were connected ended them without a question. It asks now
+  (with the same setting as for tabs).
+- If `hosts.json`, `settings.json` or the list of trusted server keys was in use by another
+  program at the start, HostForge took it for empty and later saved over it. It now says so, leaves the
+  file alone, and does not connect without the list of trusted keys. One odd character in that
+  list no longer makes every server look new, and lines HostForge does not use are kept.
+- Files are written to the disk completely before they replace the old ones, so a power cut cannot
+  leave an empty keychain. A second damaged file no longer replaces the first one that was kept.
+- Port forwarding: Stop now also ends the open connections of a tunnel, and tells the server to stop
+  listening for a remote one. A tunnel whose connection died, or that could not start together with a
+  terminal, is shown as failed instead of running. Deleting a host stops its tunnels. Remote tunnels
+  count their connections.
+- An account that may not open a shell showed an empty terminal. It now says why.
+- "Paste" on a snippet with several lines ran all lines but the last.
+- Restoring a backup: hosts could lose their key when the same key was already in the keychain, and the
+  history lost its dates and counts.
+- Import: a `ProxyJump` with several hosts used only the first. A config file saved with a byte-order
+  mark lost its first host.
+- Command history missed commands on slow connections, when Enter was pressed before the server had
+  echoed the line.
+- A saved password is no longer offered as the answer to a "one-time password" question.
+- "Save in the keychain" is no longer ticked beforehand, and is not offered for unsaved quick
+  connections, whose passwords stayed in the keychain without a host.
+- New hosts take over the tag you are filtering by, as intended.
+- Files: double-clicking a link to a folder opens it instead of downloading the whole folder; dropping
+  files on a tab whose Files panel is closed says what to do; transfers stay listed when you switch
+  between split panes; a download that cannot replace a file leaves the old file in place; uploads on
+  slow connections no longer time out after 10 seconds.
+
 ## [1.0.1] - 2026-12-19
 
 Security and correctness fixes from an independent review.

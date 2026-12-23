@@ -41,6 +41,8 @@ pub struct Target {
 pub enum Prompt {
     /// The server's key is not trusted yet (`changed` is None) or differs from the stored one.
     HostKey { host: String, port: u16, algorithm: String, fingerprint: String, changed: Option<Vec<(String, String)>> },
+    /// The host has no user name saved.
+    Username { label: String },
     Password { label: String, retry: bool },
     Passphrase { key_name: String, retry: bool },
     /// Keyboard-interactive prompts other than a plain password (one-time codes...).
@@ -64,6 +66,8 @@ pub enum Event {
     Prompt(Prompt, oneshot::Sender<Answer>),
     /// A secret the user asked to save, sent only after it worked.
     Remember(Remember),
+    /// Something the user should know that does not end the session.
+    Notice(String),
     Connected(Arc<Connection>),
     /// The session ended. `None`: the remote shell exited normally.
     Closed(Option<String>),
@@ -93,7 +97,15 @@ impl Asker {
     }
 }
 
-type RemoteForwards = Arc<Mutex<HashMap<u32, (String, u16)>>>;
+/// Where connections to a remotely forwarded port go, with the rule's counters.
+#[derive(Clone)]
+struct RemoteDest {
+    host: String,
+    port: u16,
+    ctx: ForwardCtx,
+}
+
+type RemoteForwards = Arc<Mutex<HashMap<u32, RemoteDest>>>;
 
 pub struct Client {
     host: String,
@@ -102,6 +114,9 @@ pub struct Client {
     asker: Asker,
     rejected: Arc<Mutex<Option<String>>>,
     rforwards: RemoteForwards,
+    /// True while the user is looking at the host-key question (that time does
+    /// not count towards the handshake timeout).
+    asking: Arc<AtomicBool>,
 }
 
 fn server_key(k: &PublicKeyOrCertificate) -> PublicKey {
@@ -116,6 +131,10 @@ impl client::Handler for Client {
 
     async fn check_server_key(&mut self, server_public_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let key = server_key(server_public_key);
+        if let Some(e) = self.known.lock().ok().and_then(|k| k.load_error.clone()) {
+            *self.rejected.lock().unwrap() = Some(e);
+            return Ok(false);
+        }
         let status = self.known.lock().map(|k| k.check(&self.host, self.port, &key)).unwrap_or(Status::Unknown);
         let changed = match status {
             Status::Trusted => return Ok(true),
@@ -124,10 +143,14 @@ impl client::Handler for Client {
         };
         let was_changed = changed.is_some();
         let prompt = Prompt::HostKey { host: self.host.clone(), port: self.port, algorithm: known_hosts::algorithm(&key), fingerprint: known_hosts::fingerprint(&key), changed };
-        match self.asker.ask(prompt).await {
+        self.asking.store(true, Ordering::SeqCst);
+        let answer = self.asker.ask(prompt).await;
+        self.asking.store(false, Ordering::SeqCst);
+        match answer {
             Some(Answer::Yes) => {
-                if let Ok(mut k) = self.known.lock() {
-                    let _ = k.add(&self.host, self.port, &key, was_changed);
+                let saved = self.known.lock().map_err(|_| "the list is not available".to_string()).and_then(|mut k| k.add(&self.host, self.port, &key, was_changed));
+                if let Err(e) = saved {
+                    self.asker.send(Event::Notice(format!("The key of {} is trusted for now, but could not be saved: {e}", self.host)));
                 }
                 Ok(true)
             }
@@ -153,13 +176,14 @@ impl client::Handler for Client {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let dest = self.rforwards.lock().unwrap().get(&connected_port).cloned();
-        let Some((host, port)) = dest else {
+        let Some(RemoteDest { host, port, ctx }) = dest else {
             drop(reply);
             return Ok(());
         };
         reply.accept().await;
         tokio::spawn(async move {
             if let Ok(Ok(mut tcp)) = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect((host.as_str(), port))).await {
+                let _count = ctx.count();
                 let mut stream = channel.into_stream();
                 let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
             }
@@ -217,7 +241,10 @@ impl Connection {
     pub async fn sftp(&self) -> Result<russh_sftp::client::SftpSession, String> {
         let ch = self.handle.channel_open_session().await.map_err(|e| format!("Could not open a channel for SFTP: {e}"))?;
         ch.request_subsystem(true, "sftp").await.map_err(|e| format!("The server refused SFTP: {e}"))?;
-        russh_sftp::client::SftpSession::new(ch.into_stream()).await.map_err(|e| format!("SFTP did not start: {e}"))
+        // The library's 10 seconds per request is too short for a slow uplink,
+        // where half a megabyte of writes can be waiting in the queue.
+        let cfg = russh_sftp::client::Config { request_timeout_secs: 60, ..Default::default() };
+        russh_sftp::client::SftpSession::new_with_config(ch.into_stream(), cfg).await.map_err(|e| format!("SFTP did not start: {e}"))
     }
 }
 
@@ -240,6 +267,31 @@ fn config(host: &Host) -> Arc<client::Config> {
     Arc::new(c)
 }
 
+/// How long the SSH handshake may take, not counting the time the user needs
+/// to compare a fingerprint. Milliseconds; changed only by tests.
+pub static HANDSHAKE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(30_000);
+
+/// Runs a handshake with a timeout that pauses while `asking` is set.
+async fn with_handshake_timeout<T>(fut: impl std::future::Future<Output = T>, asking: &AtomicBool) -> Option<T> {
+    const STEP: Duration = Duration::from_millis(100);
+    let limit = Duration::from_millis(HANDSHAKE_TIMEOUT_MS.load(Ordering::Relaxed));
+    let mut used = Duration::ZERO;
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            r = &mut fut => return Some(r),
+            _ = tokio::time::sleep(STEP) => {
+                if !asking.load(Ordering::SeqCst) {
+                    used += STEP;
+                    if used >= limit {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Connects through every hop of `chain` (jump hosts first) and authenticates each.
 pub async fn connect(chain: Vec<Target>, known: Arc<Mutex<KnownHosts>>, asker: &Asker) -> Result<Arc<Connection>, String> {
     let mut via: Option<Arc<Connection>> = None;
@@ -252,7 +304,8 @@ pub async fn connect(chain: Vec<Target>, known: Arc<Mutex<KnownHosts>>, asker: &
         }
         let rejected = Arc::new(Mutex::new(None));
         let rforwards: RemoteForwards = Arc::new(Mutex::new(HashMap::new()));
-        let handler = Client { host: h.address.clone(), port: h.port, known: known.clone(), asker: asker.clone(), rejected: rejected.clone(), rforwards: rforwards.clone() };
+        let asking = Arc::new(AtomicBool::new(false));
+        let handler = Client { host: h.address.clone(), port: h.port, known: known.clone(), asker: asker.clone(), rejected: rejected.clone(), rforwards: rforwards.clone(), asking: asking.clone() };
         let cfg = config(h);
         let result = match &via {
             None => {
@@ -262,33 +315,63 @@ pub async fn connect(chain: Vec<Target>, known: Arc<Mutex<KnownHosts>>, asker: &
                     .map_err(|_| format!("{}:{} did not answer within 15 seconds.", h.address, h.port))?
                     .map_err(|e| friendly_io(&e, &h.address, h.port))?;
                 let _ = tcp.set_nodelay(true);
-                tokio::time::timeout(Duration::from_secs(30), client::connect_stream(cfg, tcp, handler)).await
+                with_handshake_timeout(client::connect_stream(cfg, tcp, handler), &asking).await
             }
             Some(prev) => {
                 asker.status(format!("Connecting to {label} through {}…", prev.label));
-                let ch = prev
-                    .handle
-                    .channel_open_direct_tcpip(h.address.clone(), h.port as u32, "127.0.0.1", 0)
+                let ch = tokio::time::timeout(Duration::from_secs(30), prev.handle.channel_open_direct_tcpip(h.address.clone(), h.port as u32, "127.0.0.1", 0))
                     .await
+                    .map_err(|_| format!("The jump host {} got no answer from {}:{} within 30 seconds.", prev.label, h.address, h.port))?
                     .map_err(|e| format!("The jump host {} could not reach {}:{} ({e}).", prev.label, h.address, h.port))?;
-                tokio::time::timeout(Duration::from_secs(30), client::connect_stream(cfg, ch.into_stream(), handler)).await
+                with_handshake_timeout(client::connect_stream(cfg, ch.into_stream(), handler), &asking).await
             }
         };
         let mut handle = match result {
-            Err(_) => return Err(format!("{label}: the SSH handshake took too long.")),
-            Ok(Err(e)) => {
+            None => return Err(format!("{label}: the SSH handshake took too long.")),
+            Some(Err(e)) => {
                 if let Some(r) = rejected.lock().unwrap().take() {
                     return Err(r);
                 }
                 return Err(format!("{label}: SSH handshake failed ({e})."));
             }
-            Ok(Ok(h)) => h,
+            Some(Ok(h)) => h,
         };
         asker.status(format!("Signing in to {label}…"));
         authenticate(&mut handle, &target, asker).await?;
         via = Some(Arc::new(Connection { handle, rforwards, label, _via: via.take() }));
     }
     via.ok_or_else(|| "Nothing to connect to.".into())
+}
+
+/// After a first step (a key, the agent or a password) the server may want a
+/// second one: `AuthenticationMethods publickey,keyboard-interactive`, as used
+/// for one-time codes. Returns whether the user is signed in.
+async fn second_step(handle: &mut Handle<Client>, user: &str, first: &russh::client::AuthResult, label: &str, asker: &Asker) -> Result<bool, String> {
+    use russh::client::AuthResult as A;
+    match first {
+        A::Success => Ok(true),
+        A::Failure { partial_success: false, .. } => Ok(false),
+        A::Failure { .. } if methods_allow(first, MethodKind::KeyboardInteractive) => {
+            asker.status("The server asks for a second step…");
+            if keyboard_interactive(handle, user, None, label, asker).await? {
+                Ok(true)
+            } else {
+                Err(format!("{label}: the first sign-in step worked, but the server did not accept the second one."))
+            }
+        }
+        A::Failure { .. } if methods_allow(first, MethodKind::Password) => {
+            for attempt in 0..3 {
+                let Some(Answer::Secret { value, .. }) = asker.ask(Prompt::Password { label: label.to_string(), retry: attempt > 0 }).await else {
+                    return Err("Sign-in cancelled.".into());
+                };
+                if handle.authenticate_password(user.to_string(), value.as_str()).await.map_err(|e| format!("Sign-in failed: {e}"))?.success() {
+                    return Ok(true);
+                }
+            }
+            Err(format!("{label}: the key was accepted, but the password was not."))
+        }
+        A::Failure { .. } => Err(format!("{label}: the server wants a further sign-in step that HostForge does not support.")),
+    }
 }
 
 fn methods_allow(r: &russh::client::AuthResult, kind: MethodKind) -> bool {
@@ -300,9 +383,15 @@ fn methods_allow(r: &russh::client::AuthResult, kind: MethodKind) -> bool {
 
 async fn authenticate(handle: &mut Handle<Client>, t: &Target, asker: &Asker) -> Result<(), String> {
     let h = &t.host;
-    let user = h.username.clone();
+    let mut user = h.username.clone();
     if user.is_empty() {
-        return Err(format!("{}: no user name is set. Edit the host and fill in Username.", h.display_name()));
+        user = match asker.ask(Prompt::Username { label: h.address.clone() }).await {
+            Some(Answer::Secret { value, .. }) => value.trim().to_string(),
+            _ => return Err("Sign-in cancelled.".into()),
+        };
+        if user.is_empty() {
+            return Err(format!("{}: no user name was given.", h.display_name()));
+        }
     }
     let label = format!("{}@{}", user, h.address);
     match h.auth {
@@ -321,10 +410,10 @@ async fn authenticate(handle: &mut Handle<Client>, t: &Target, asker: &Asker) ->
                     },
                 };
                 let r = handle.authenticate_password(user.clone(), pw.as_str()).await.map_err(|e| format!("Sign-in failed: {e}"))?;
-                let ok = if r.success() {
+                let ok = if second_step(handle, &user, &r, &label, asker).await? {
                     true
                 } else if methods_allow(&r, MethodKind::KeyboardInteractive) {
-                    keyboard_interactive(handle, &user, &pw, &label, asker).await?
+                    keyboard_interactive(handle, &user, Some(&pw), &label, asker).await?
                 } else {
                     if !methods_allow(&r, MethodKind::Password) && !methods_allow(&r, MethodKind::KeyboardInteractive) {
                         return Err(format!("{}: the server does not accept passwords. Use a key or the SSH agent.", h.display_name()));
@@ -361,8 +450,8 @@ async fn authenticate(handle: &mut Handle<Client>, t: &Target, asker: &Asker) ->
                 }
             };
             let hash = if key.algorithm().is_rsa() { handle.best_supported_rsa_hash().await.ok().flatten().flatten() } else { None };
-            let r = handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await.map_err(|e| format!("Sign-in failed: {e}"))?;
-            if r.success() {
+            let r = handle.authenticate_publickey(user.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), hash)).await.map_err(|e| format!("Sign-in failed: {e}"))?;
+            if second_step(handle, &user, &r, &label, asker).await? {
                 if let (true, Some(p)) = (remember, passphrase) {
                     asker.send(Event::Remember(Remember::Passphrase { key_id: entry.id.clone(), value: p }));
                 }
@@ -371,14 +460,21 @@ async fn authenticate(handle: &mut Handle<Client>, t: &Target, asker: &Asker) ->
                 Err(format!("{}: the server refused the key \"{}\". Add its public key to ~/.ssh/authorized_keys on the server.", h.display_name(), entry.name))
             }
         }
-        AuthMethod::Agent => agent_auth(handle, &user, h).await,
+        AuthMethod::Agent => agent_auth(handle, &user, h, &label, asker).await,
     }
 }
 
-async fn keyboard_interactive(handle: &mut Handle<Client>, user: &str, password: &str, label: &str, asker: &Asker) -> Result<bool, String> {
+/// Whether a keyboard-interactive question wants the account's password (and
+/// not a "one-time password", which must never be answered with the saved one).
+fn asks_for_password(prompt: &str) -> bool {
+    let p = prompt.to_lowercase();
+    p.contains("password") && !["one-time", "one time", "onetime", "otp", "oath", "code", "token", "new password"].iter().any(|w| p.contains(w))
+}
+
+async fn keyboard_interactive(handle: &mut Handle<Client>, user: &str, password: Option<&str>, label: &str, asker: &Asker) -> Result<bool, String> {
     use russh::client::KeyboardInteractiveAuthResponse as R;
     let mut resp = handle.authenticate_keyboard_interactive_start(user.to_string(), None).await.map_err(|e| e.to_string())?;
-    let mut used_password = false;
+    let mut password = password;
     for _ in 0..8 {
         match resp {
             R::Success => return Ok(true),
@@ -386,9 +482,8 @@ async fn keyboard_interactive(handle: &mut Handle<Client>, user: &str, password:
             R::InfoRequest { instructions, prompts, .. } => {
                 let answers: Vec<String> = if prompts.is_empty() {
                     vec![]
-                } else if prompts.len() == 1 && !prompts[0].echo && prompts[0].prompt.to_lowercase().contains("password") && !used_password {
-                    used_password = true;
-                    vec![password.to_string()]
+                } else if let Some(pw) = password.take_if(|_| prompts.len() == 1 && !prompts[0].echo && asks_for_password(&prompts[0].prompt)) {
+                    vec![pw.to_string()]
                 } else {
                     let p = Prompt::Interactive { label: label.to_string(), instructions, prompts: prompts.iter().map(|p| (p.prompt.clone(), p.echo)).collect() };
                     match asker.ask(p).await {
@@ -404,7 +499,7 @@ async fn keyboard_interactive(handle: &mut Handle<Client>, user: &str, password:
     Ok(false)
 }
 
-async fn try_agent<S>(handle: &mut Handle<Client>, user: &str, agent: &mut AgentClient<S>) -> Result<bool, String>
+async fn try_agent<S>(handle: &mut Handle<Client>, user: &str, agent: &mut AgentClient<S>) -> Result<Option<russh::client::AuthResult>, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + russh::keys::agent::client::AgentStream,
 {
@@ -413,27 +508,31 @@ where
         let AgentIdentity::PublicKey { key, .. } = id else { continue };
         let hash = if key.algorithm().is_rsa() { handle.best_supported_rsa_hash().await.ok().flatten().flatten() } else { None };
         if let Ok(r) = handle.authenticate_publickey_with(user.to_string(), key, hash, agent).await {
-            if r.success() {
-                return Ok(true);
+            if r.success() || matches!(r, russh::client::AuthResult::Failure { partial_success: true, .. }) {
+                return Ok(Some(r));
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[cfg(windows)]
-async fn agent_auth(handle: &mut Handle<Client>, user: &str, h: &Host) -> Result<(), String> {
+async fn agent_auth(handle: &mut Handle<Client>, user: &str, h: &Host, label: &str, asker: &Asker) -> Result<(), String> {
     let mut found_agent = false;
     if let Ok(mut a) = AgentClient::connect_pageant().await {
         found_agent = true;
-        if try_agent(handle, user, &mut a).await.unwrap_or(false) {
-            return Ok(());
+        if let Ok(Some(r)) = try_agent(handle, user, &mut a).await {
+            if second_step(handle, user, &r, label, asker).await? {
+                return Ok(());
+            }
         }
     }
     if let Ok(mut a) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
         found_agent = true;
-        if try_agent(handle, user, &mut a).await.unwrap_or(false) {
-            return Ok(());
+        if let Ok(Some(r)) = try_agent(handle, user, &mut a).await {
+            if second_step(handle, user, &r, label, asker).await? {
+                return Ok(());
+            }
         }
     }
     if found_agent {
@@ -444,7 +543,7 @@ async fn agent_auth(handle: &mut Handle<Client>, user: &str, h: &Host) -> Result
 }
 
 #[cfg(not(windows))]
-async fn agent_auth(_handle: &mut Handle<Client>, _user: &str, _h: &Host) -> Result<(), String> {
+async fn agent_auth(_handle: &mut Handle<Client>, _user: &str, _h: &Host, _label: &str, _asker: &Asker) -> Result<(), String> {
     Err("SSH agent support is Windows-only in HostForge.".into())
 }
 
@@ -455,7 +554,6 @@ async fn agent_auth(_handle: &mut Handle<Client>, _user: &str, _h: &Host) -> Res
 pub enum Input {
     Data(Vec<u8>),
     Resize { cols: u16, rows: u16 },
-    Close,
 }
 
 /// A running terminal session, owned by a tab.
@@ -464,8 +562,9 @@ pub struct Session {
     input: mpsc::UnboundedSender<Input>,
     pub events: std::sync::mpsc::Receiver<Event>,
     task: tokio::task::JoinHandle<()>,
-    /// Set once the shell is open (from then on Close ends it cleanly).
+    /// Set once the shell is open (from then on closing ends it cleanly).
     shell_open: Arc<AtomicBool>,
+    closer: Arc<tokio::sync::Notify>,
 }
 
 impl Session {
@@ -476,7 +575,8 @@ impl Session {
         let _ = self.input.send(Input::Resize { cols, rows });
     }
     pub fn close(&self) {
-        let _ = self.input.send(Input::Close);
+        // Its own signal, not a message behind input the server may never take.
+        self.closer.notify_one();
     }
     pub fn is_finished(&self) -> bool {
         self.task.is_finished()
@@ -485,7 +585,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.input.send(Input::Close);
+        self.close();
         // Still connecting or signing in (perhaps to a server that stalls, or
         // waiting on a prompt): nothing reads the input yet, so stop the task.
         if !self.shell_open.load(Ordering::SeqCst) {
@@ -507,6 +607,9 @@ pub fn start_shell(spec: ShellSpec, known: Arc<Mutex<KnownHosts>>, term: Arc<Mut
     let t2 = term.clone();
     let shell_open = Arc::new(AtomicBool::new(false));
     let open_flag = shell_open.clone();
+    let closer = Arc::new(tokio::sync::Notify::new());
+    let closed = closer.clone();
+    let replies = itx.clone();
     let task = runtime().spawn(async move {
         let conn = match connect(spec.chain, known, &asker).await {
             Ok(c) => c,
@@ -516,7 +619,7 @@ pub fn start_shell(spec: ShellSpec, known: Arc<Mutex<KnownHosts>>, term: Arc<Mut
             }
         };
         let (rows, cols) = t2.lock().unwrap().size();
-        let mut ch = match conn.open_shell(cols, rows).await {
+        let ch = match conn.open_shell(cols, rows).await {
             Ok(c) => c,
             Err(e) => {
                 asker.send(Event::Closed(Some(e)));
@@ -525,15 +628,34 @@ pub fn start_shell(spec: ShellSpec, known: Arc<Mutex<KnownHosts>>, term: Arc<Mut
         };
         open_flag.store(true, Ordering::SeqCst);
         asker.send(Event::Connected(conn.clone()));
-        if !spec.startup.trim().is_empty() {
-            let mut cmd = spec.startup.trim().replace("\r\n", "\r").replace('\n', "\r");
-            cmd.push('\r');
-            let _ = ch.data(cmd.as_bytes()).await;
-        }
+        let (mut output, input) = ch.split();
+        let input = Arc::new(input);
+        let startup = spec.startup.trim().replace("\r\n", "\r").replace('\n', "\r");
+        // Input has a task of its own. If one task did both, it could wait for
+        // the server to take more input while the server waits for its output
+        // to be read, and a big paste would freeze the session for good.
+        let writer = {
+            let input = input.clone();
+            tokio::spawn(async move {
+                if !startup.is_empty() && input.data(format!("{startup}\r").as_bytes()).await.is_err() {
+                    return;
+                }
+                while let Some(msg) = irx.recv().await {
+                    let ok = match msg {
+                        Input::Data(d) => input.data(&d[..]).await.is_ok(),
+                        Input::Resize { cols, rows } => input.window_change(cols as u32, rows as u32, 0, 0).await.is_ok(),
+                    };
+                    if !ok {
+                        return; // the connection is gone; the reader reports it
+                    }
+                }
+            })
+        };
         let mut exit_code = None;
+        let mut answered = 0;
         let reason = loop {
             tokio::select! {
-                msg = ch.wait() => match msg {
+                msg = output.wait() => match msg {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                         let reply = {
                             let mut t = t2.lock().unwrap();
@@ -541,37 +663,38 @@ pub fn start_shell(spec: ShellSpec, known: Arc<Mutex<KnownHosts>>, term: Arc<Mut
                             t.take_responses()
                         };
                         if !reply.is_empty() {
-                            let _ = ch.data(&reply[..]).await;
+                            let _ = replies.send(Input::Data(reply));
                         }
                         notify();
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => exit_code = Some(exit_status),
-                    Some(ChannelMsg::Eof) => {}
-                    Some(ChannelMsg::Close) | None => {
-                        break if conn.is_closed() && exit_code.is_none() { Some("The connection was lost.".to_string()) } else { None };
-                    }
-                    _ => {}
-                },
-                input = irx.recv() => match input {
-                    Some(Input::Data(d)) => {
-                        if ch.data(&d[..]).await.is_err() {
-                            break Some("The connection was lost.".into());
+                    // The answers to the two requests of `open_shell`: terminal, then shell.
+                    Some(ChannelMsg::Success) => answered += 1,
+                    Some(ChannelMsg::Failure) => {
+                        answered += 1;
+                        if answered == 2 {
+                            break Some("The server does not allow a shell for this account. Its files may still work, and so may port forwarding.".to_string());
                         }
                     }
-                    Some(Input::Resize { cols, rows }) => {
-                        let _ = ch.window_change(cols as u32, rows as u32, 0, 0).await;
+                    Some(ChannelMsg::Close) => {
+                        break if conn.is_closed() && exit_code.is_none() { Some("The connection was lost.".to_string()) } else { None };
                     }
-                    Some(Input::Close) | None => {
-                        let _ = ch.close().await;
-                        break None;
-                    }
+                    // No Close message: the connection itself went away.
+                    None => break if exit_code.is_none() { Some("The connection was lost.".to_string()) } else { None },
+                    _ => {}
                 },
+                _ = closed.notified() => {
+                    writer.abort();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), input.close()).await;
+                    break None;
+                }
             }
         };
+        writer.abort();
         drop(conn);
         asker.send(Event::Closed(reason));
     });
-    Session { term, input: itx, events: erx, task, shell_open }
+    Session { term, input: itx, events: erx, task, shell_open, closer }
 }
 
 // ---------------------------------------------------------------------------
@@ -586,21 +709,62 @@ pub enum FwdState {
     Stopped,
 }
 
+/// What a running rule shares with the window.
+#[derive(Clone)]
+struct ForwardCtx {
+    state: Arc<Mutex<FwdState>>,
+    active: Arc<AtomicUsize>,
+    total: Arc<AtomicU64>,
+    notify: Notify,
+}
+
+/// Counts one open connection until it is dropped.
+struct OpenCount(ForwardCtx);
+
+impl Drop for OpenCount {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+        (self.0.notify)();
+    }
+}
+
+impl ForwardCtx {
+    fn new(state: &str, notify: Notify) -> ForwardCtx {
+        ForwardCtx { state: Arc::new(Mutex::new(FwdState::Starting(state.into()))), active: Default::default(), total: Default::default(), notify }
+    }
+    fn set(&self, s: FwdState) {
+        let mut st = self.state.lock().unwrap();
+        // Once the user stopped the rule, nothing else may change what is shown.
+        if *st != FwdState::Stopped {
+            *st = s;
+        }
+        drop(st);
+        (self.notify)();
+    }
+    fn count(&self) -> OpenCount {
+        self.total.fetch_add(1, Ordering::Relaxed);
+        self.active.fetch_add(1, Ordering::Relaxed);
+        (self.notify)();
+        OpenCount(self.clone())
+    }
+}
+
 /// A running forward. Dropping it stops it.
 pub struct ForwardHandle {
+    pub rule_id: String,
     pub state: Arc<Mutex<FwdState>>,
     pub active: Arc<AtomicUsize>,
     pub total: Arc<AtomicU64>,
     pub events: Option<std::sync::mpsc::Receiver<Event>>,
-    stop: Arc<AtomicBool>,
-    task: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl ForwardHandle {
+    /// Stops listening, ends the tunnel's open connections and, for a remote
+    /// rule, tells the server to stop listening too.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        self.task.abort();
         *self.state.lock().unwrap() = FwdState::Stopped;
+        let _ = self.stop.send(true);
     }
     pub fn state(&self) -> FwdState {
         self.state.lock().unwrap().clone()
@@ -609,97 +773,142 @@ impl ForwardHandle {
 
 impl Drop for ForwardHandle {
     fn drop(&mut self) {
-        self.task.abort();
+        let _ = self.stop.send(true);
     }
 }
 
-async fn run_forward(conn: Arc<Connection>, rule: Forward, state: Arc<Mutex<FwdState>>, active: Arc<AtomicUsize>, total: Arc<AtomicU64>, notify: Notify) {
-    let set = |s: FwdState| {
-        *state.lock().unwrap() = s;
-        notify();
-    };
+type Stopped = tokio::sync::watch::Receiver<bool>;
+
+/// Waits until the rule is stopped (or its handle is dropped).
+async fn stopped(rx: &mut Stopped) {
+    let _ = rx.wait_for(|s| *s).await;
+}
+
+async fn closed(conn: &Connection) {
+    while !conn.is_closed() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+const CONNECTION_CLOSED: &str = "The SSH connection closed.";
+
+async fn run_forward(conn: Arc<Connection>, rule: Forward, ctx: ForwardCtx, mut stop: Stopped) {
     match rule.kind {
-        ForwardKind::Local => {
+        ForwardKind::Local | ForwardKind::Dynamic => {
             let listener = match tokio::net::TcpListener::bind((rule.bind_addr.as_str(), rule.bind_port)).await {
                 Ok(l) => l,
-                Err(e) => return set(FwdState::Failed(format!("Could not listen on {}:{}: {e}", rule.bind_addr, rule.bind_port))),
+                Err(e) => return ctx.set(FwdState::Failed(format!("Could not listen on {}:{}: {e}", rule.bind_addr, rule.bind_port))),
             };
             let port = listener.local_addr().map(|a| a.port()).unwrap_or(rule.bind_port);
-            set(FwdState::Running(format!("Listening on {}:{port}", rule.bind_addr)));
+            let what = if rule.kind == ForwardKind::Dynamic { "SOCKS5 proxy on" } else { "Listening on" };
+            ctx.set(FwdState::Running(format!("{what} {}:{port}", rule.bind_addr)));
+            // Dropped together with this task, which ends the open connections.
+            let mut open = tokio::task::JoinSet::new();
             loop {
-                let Ok((mut tcp, peer)) = listener.accept().await else { break };
-                if conn.is_closed() {
-                    break set(FwdState::Failed("The SSH connection closed.".into()));
+                tokio::select! {
+                    _ = stopped(&mut stop) => return,
+                    _ = closed(&conn) => return ctx.set(FwdState::Failed(CONNECTION_CLOSED.into())),
+                    Some(_) = open.join_next() => {}
+                    r = listener.accept() => match r {
+                        Ok((tcp, peer)) => {
+                            let (conn, rule, ctx) = (conn.clone(), rule.clone(), ctx.clone());
+                            open.spawn(async move { tunnel(&conn, &rule, tcp, peer, &ctx).await });
+                        }
+                        // One client that vanished before it was accepted; the listener is fine.
+                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    },
                 }
-                let conn = conn.clone();
-                let (dh, dp) = (rule.dest_host.clone(), rule.dest_port);
-                let active = active.clone();
-                total.fetch_add(1, Ordering::Relaxed);
-                let notify = notify.clone();
-                tokio::spawn(async move {
-                    let ch = conn.handle.channel_open_direct_tcpip(dh, dp as u32, peer.ip().to_string(), peer.port() as u32).await;
-                    if let Ok(ch) = ch {
-                        active.fetch_add(1, Ordering::Relaxed);
-                        notify();
-                        let mut s = ch.into_stream();
-                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut s).await;
-                        active.fetch_sub(1, Ordering::Relaxed);
-                        notify();
-                    }
-                });
             }
         }
         ForwardKind::Remote => {
-            let res = conn.handle.tcpip_forward(rule.bind_addr.clone(), rule.bind_port as u32).await;
+            let res = tokio::select! {
+                _ = stopped(&mut stop) => return,
+                r = conn.handle.tcpip_forward(rule.bind_addr.clone(), rule.bind_port as u32) => r,
+            };
             let port = match res {
                 Ok(p) if p != 0 => p,
                 Ok(_) => rule.bind_port as u32,
-                Err(e) => return set(FwdState::Failed(format!("The server refused to listen on {}:{} ({e}). The server may need AllowTcpForwarding yes.", rule.bind_addr, rule.bind_port))),
+                Err(e) => return ctx.set(FwdState::Failed(format!("The server refused to listen on {}:{} ({e}). The server may need AllowTcpForwarding yes.", rule.bind_addr, rule.bind_port))),
             };
-            conn.rforwards.lock().unwrap().insert(port, (rule.dest_host.clone(), rule.dest_port));
-            if port != rule.bind_port as u32 {
-                conn.rforwards.lock().unwrap().insert(rule.bind_port as u32, (rule.dest_host.clone(), rule.dest_port));
+            let ports = [port, rule.bind_port as u32];
+            for p in ports {
+                conn.rforwards.lock().unwrap().insert(p, RemoteDest { host: rule.dest_host.clone(), port: rule.dest_port, ctx: ctx.clone() });
             }
-            set(FwdState::Running(format!("Server listens on {}:{port}", rule.bind_addr)));
-            while !conn.is_closed() {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+            ctx.set(FwdState::Running(format!("Server listens on {}:{port}", rule.bind_addr)));
+            tokio::select! {
+                _ = closed(&conn) => return ctx.set(FwdState::Failed(CONNECTION_CLOSED.into())),
+                _ = stopped(&mut stop) => {}
             }
-            set(FwdState::Failed("The SSH connection closed.".into()));
+            for p in ports {
+                conn.rforwards.lock().unwrap().remove(&p);
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), conn.handle.cancel_tcpip_forward(rule.bind_addr.clone(), port)).await;
         }
+    }
+}
+
+/// Carries one accepted connection of a local or dynamic rule.
+async fn tunnel(conn: &Connection, rule: &Forward, mut tcp: tokio::net::TcpStream, peer: std::net::SocketAddr, ctx: &ForwardCtx) {
+    let socks = rule.kind == ForwardKind::Dynamic;
+    let (host, port) = if socks {
+        match tokio::time::timeout(Duration::from_secs(15), crate::socks::accept(&mut tcp)).await {
+            Ok(Ok(dest)) => dest,
+            _ => return,
+        }
+    } else {
+        (rule.dest_host.clone(), rule.dest_port)
+    };
+    let opened = conn.handle.channel_open_direct_tcpip(host, port as u32, peer.ip().to_string(), peer.port() as u32).await;
+    if socks && crate::socks::reply(&mut tcp, opened.is_ok()).await.is_err() {
+        return;
+    }
+    if let Ok(ch) = opened {
+        let _count = ctx.count();
+        let mut s = ch.into_stream();
+        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut s).await;
     }
 }
 
 /// Starts a rule on an existing connection (a terminal tab's).
 pub fn forward_on(conn: Arc<Connection>, rule: Forward, notify: Notify) -> ForwardHandle {
-    let state = Arc::new(Mutex::new(FwdState::Starting("Starting…".into())));
-    let active = Arc::new(AtomicUsize::new(0));
-    let total = Arc::new(AtomicU64::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-    let (s, a, t) = (state.clone(), active.clone(), total.clone());
-    let task = runtime().spawn(run_forward(conn, rule, s, a, t, notify));
-    ForwardHandle { state, active, total, events: None, stop, task }
+    let ctx = ForwardCtx::new("Starting…", notify);
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let handle = ForwardHandle { rule_id: rule.id.clone(), state: ctx.state.clone(), active: ctx.active.clone(), total: ctx.total.clone(), events: None, stop };
+    runtime().spawn(run_forward(conn, rule, ctx, rx));
+    handle
 }
 
 /// Connects on its own and starts a rule (the Port forwarding page).
 pub fn forward_standalone(chain: Vec<Target>, rule: Forward, known: Arc<Mutex<KnownHosts>>, notify: Notify) -> ForwardHandle {
-    let state = Arc::new(Mutex::new(FwdState::Starting("Connecting…".into())));
-    let active = Arc::new(AtomicUsize::new(0));
-    let total = Arc::new(AtomicU64::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
+    let ctx = ForwardCtx::new("Connecting…", notify.clone());
+    let (stop, mut rx) = tokio::sync::watch::channel(false);
     let (etx, erx) = std::sync::mpsc::channel();
-    let asker = Asker::new(etx, notify.clone());
-    let (s, a, t) = (state.clone(), active.clone(), total.clone());
-    let task = runtime().spawn(async move {
-        match connect(chain, known, &asker).await {
-            Ok(conn) => {
-                asker.send(Event::Connected(conn.clone()));
-                run_forward(conn, rule, s, a, t, notify).await
-            }
-            Err(e) => {
-                *s.lock().unwrap() = FwdState::Failed(e);
-                notify();
-            }
+    let handle = ForwardHandle { rule_id: rule.id.clone(), state: ctx.state.clone(), active: ctx.active.clone(), total: ctx.total.clone(), events: Some(erx), stop };
+    let asker = Asker::new(etx, notify);
+    runtime().spawn(async move {
+        let conn = tokio::select! {
+            _ = stopped(&mut rx) => return,
+            c = connect(chain, known, &asker) => c,
+        };
+        match conn {
+            Ok(conn) => run_forward(conn, rule, ctx, rx).await,
+            Err(e) => ctx.set(FwdState::Failed(e)),
         }
     });
-    ForwardHandle { state, active, total, events: Some(erx), stop, task }
+    handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_password_never_answers_a_one_time_code() {
+        for p in ["Password: ", "me@host's password:", "Password for me:"] {
+            assert!(asks_for_password(p), "{p}");
+        }
+        for p in ["One-time password (OATH) for `me': ", "Verification code: ", "OTP password:", "Enter token password", "New password: "] {
+            assert!(!asks_for_password(p), "{p}");
+        }
+    }
 }

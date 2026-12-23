@@ -96,7 +96,7 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
     let tag = app.tag_filter.clone();
     let visible: Vec<Host> = app.store.hosts.iter().filter(|h| h.matches(&q) && tag.as_ref().is_none_or(|t| h.tags.contains(t))).cloned().collect();
 
-    if app.store.hosts.is_empty() {
+    if app.store.hosts.is_empty() && quick_target(&q).is_none() {
         widgets::empty_state(ui, Icon::SERVER, "No hosts yet", "Add your first server, or import them from an OpenSSH config file or PuTTY.");
         ui.vertical_centered(|ui| {
             ui.horizontal(|ui| {
@@ -321,7 +321,8 @@ fn import_ssh_config(app: &mut App) {
         dlg = dlg.set_directory(home.join(".ssh")).set_file_name("config");
     }
     let Some(path) = dlg.pick_file() else { return };
-    match std::fs::read_to_string(&path) {
+    // Lossy: a comment saved in an old code page must not stop the import.
+    match std::fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) {
         Ok(text) => {
             let home = crate::paths::home_dir();
             let list = crate::import::parse_ssh_config(&text, home.as_deref());
@@ -369,8 +370,9 @@ pub struct Editor {
 
 impl Editor {
     pub fn new(tag: Option<String>) -> Editor {
+        let tags_text = tag.clone().unwrap_or_default();
         let host = Host { tags: tag.into_iter().collect(), ..Default::default() };
-        Editor { host, is_new: true, password: Zeroizing::new(String::new()), password_touched: false, forget_password: false, tags_text: String::new(), error: None }
+        Editor { host, is_new: true, password: Zeroizing::new(String::new()), password_touched: false, forget_password: false, tags_text, error: None }
     }
     pub fn edit(host: Host) -> Editor {
         let tags_text = host.tags.join(", ");

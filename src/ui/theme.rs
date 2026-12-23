@@ -297,6 +297,7 @@ impl Icon {
     pub const TERMINAL: Icon = Icon("\u{E756}");
     pub const KEY: Icon = Icon("\u{E8D7}");
     pub const UP: Icon = Icon("\u{E74A}");
+    pub const DOWN: Icon = Icon("\u{E74B}");
     pub const NEW_FOLDER: Icon = Icon("\u{E8F4}");
     pub const RENAME: Icon = Icon("\u{E8AC}");
     pub const SPLIT: Icon = Icon("\u{E8A9}");

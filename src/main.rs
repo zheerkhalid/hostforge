@@ -11,7 +11,7 @@ Usage: HostForge.exe [options]
   --screenshot <png>     (with --demo) Save a picture of the window and quit
   --view <name>          Page for --screenshot: hosts, terminal, split, sftp,
                          history, editor, keychain, snippets, forwarding,
-                         known-hosts, settings, hostkey
+                         known-hosts, settings, hostkey, find, locked
   --light                Light theme (for --screenshot)
   --selftest             Check encryption, keys, terminal and SSH against a
                          throwaway local server, then quit

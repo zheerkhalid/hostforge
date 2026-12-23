@@ -16,6 +16,8 @@ pub mod paths;
 pub mod selftest;
 pub mod sftp;
 pub mod shot;
+pub mod single;
+pub mod socks;
 pub mod ssh;
 pub mod term;
 pub mod testserver;

@@ -40,6 +40,17 @@ pub(crate) fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
 }
 
 pub fn run(options: Options) -> Result<(), String> {
+    let _lock = if options.demo {
+        None
+    } else {
+        match crate::single::claim(&crate::paths::data_dir()) {
+            crate::single::Start::First(l) => l,
+            crate::single::Start::AlreadyRunning => {
+                crate::single::ask_to_show(&crate::paths::data_dir());
+                return Ok(());
+            }
+        }
+    };
     let title = if options.demo { "HostForge (demo)" } else { "HostForge" };
     let mut viewport = egui::ViewportBuilder::default().with_title(title).with_inner_size([1360.0, 820.0]).with_min_inner_size([900.0, 560.0]).with_icon(window_icon()).with_drag_and_drop(true);
     if options.screenshot.is_some() {

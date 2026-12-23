@@ -4,7 +4,7 @@
 
 use super::theme::{xterm256, Scheme};
 use crate::history::LineTracker;
-use crate::term::Term;
+use crate::term::{Match, Term};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, Ui};
 use std::sync::{Arc, Mutex};
 
@@ -35,12 +35,16 @@ pub struct TermCfg<'a> {
     pub record: bool,
     /// Accept keyboard input (false while disconnected: keys are dropped).
     pub live: bool,
+    /// Search results to mark, by line (see `Term::find`).
+    pub found: &'a [Match],
+    pub found_current: Option<Match>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuAction {
     Reconnect,
     SplitRight,
+    Find,
     Duplicate,
     ClearScrollback,
     Close,
@@ -312,6 +316,14 @@ impl TermView {
         let bracketed = t.screen().bracketed_paste();
 
         // ---- Input -------------------------------------------------------
+        for cmd in self.tracker.arrived(&t) {
+            if cfg.record {
+                out.recorded.push(cmd);
+            }
+        }
+        if self.tracker.is_waiting() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
         let events = ui.input(|i| i.events.clone());
         let mods_now = ui.input(|i| i.modifiers);
         let hovered = resp.hovered() || resp.dragged();
@@ -383,6 +395,9 @@ impl TermView {
             }
             if !focused || !cfg.live {
                 continue;
+            }
+            if matches!(ev, Event::Text(_) | Event::Ime(_) | Event::Paste(_)) {
+                self.tracker.begin(&t);
             }
             match ev {
                 Event::Text(s) => {
@@ -529,6 +544,7 @@ impl TermView {
                 if paste_needs_confirm(&text, bracketed) {
                     out.confirm_paste = Some(text);
                 } else if cfg.live {
+                    self.tracker.begin(&t);
                     self.tracker.paste(&text);
                     let b = paste_bytes(&text, bracketed);
                     self.input_bytes(&mut out, &mut t, b, false);
@@ -562,6 +578,9 @@ impl TermView {
                 }
                 run.clear();
             };
+            let line = t.line_of_row(r);
+            let from = cfg.found.partition_point(|m| m.line < line);
+            let on_line = &cfg.found[from..from + cfg.found[from..].partition_point(|m| m.line == line)];
             let mut c = 0u16;
             while c < cols {
                 let Some(cell) = screen.cell(r, c) else { break };
@@ -579,6 +598,10 @@ impl TermView {
                 }
                 if cell.dim() {
                     fg = fg.gamma_multiply(0.65);
+                }
+                if let Some(m) = on_line.iter().find(|m| (m.from..=m.to).contains(&c)) {
+                    bg = if cfg.found_current == Some(*m) { Color32::from_rgb(0xff, 0x9a, 0x2e) } else { Color32::from_rgb(0xf5, 0xdc, 0x6b) };
+                    fg = Color32::BLACK;
                 }
                 if selected(r, c) {
                     bg = s.selection;
@@ -673,6 +696,7 @@ impl TermView {
                         if paste_needs_confirm(&text, bracketed) {
                             out.confirm_paste = Some(text);
                         } else {
+                            self.tracker.begin(&term.lock().unwrap());
                             self.tracker.paste(&text);
                             out.send.extend(paste_bytes(&text, bracketed));
                         }
@@ -681,6 +705,10 @@ impl TermView {
                 }
                 if ui.button("Select all").clicked() {
                     self.select_all(&term.lock().unwrap());
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("Find…").shortcut_text("Ctrl+Shift+F")).clicked() {
+                    out.menu = Some(MenuAction::Find);
                     ui.close();
                 }
                 if ui.button("Clear scrollback").clicked() {

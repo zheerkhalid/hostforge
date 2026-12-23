@@ -10,7 +10,7 @@ use super::widgets;
 use crate::known_hosts::KnownHosts;
 use crate::model::{self, Host, Settings, Store};
 use crate::ssh::{self, Connection, Event, ForwardHandle, Notify, Remember, Target};
-use crate::term::Term;
+use crate::term::{Match, Term};
 use crate::vault::{Opened, Vault, VaultData};
 use eframe::egui::{self, vec2, Align, Color32, Frame, Key, Layout, Margin, RichText, Sense, Stroke};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -61,6 +61,19 @@ pub struct Pane {
     pub forwards: Vec<ForwardHandle>,
     pub title: Option<String>,
     pub bell: Option<f64>,
+    pub find: Option<Find>,
+}
+
+/// The search bar of a pane (Ctrl+Shift+F).
+#[derive(Default)]
+pub struct Find {
+    pub query: String,
+    matches: Vec<Match>,
+    current: usize,
+    /// The query and terminal state the matches belong to.
+    done: Option<(String, u64)>,
+    searched_at: f64,
+    focus: bool,
 }
 
 impl Pane {
@@ -144,6 +157,13 @@ pub struct App {
     hwnd: Option<isize>,
     pending_view: Option<String>,
     demo_monitor: Option<u8>,
+    /// Files that could not be read at the start and must not be written over.
+    keep_store: Option<String>,
+    keep_settings: bool,
+    /// The user agreed to close the window although servers are connected.
+    pub quit_confirmed: bool,
+    /// "Start with an empty keychain" was clicked once.
+    reset_asked: bool,
 }
 
 impl App {
@@ -153,17 +173,27 @@ impl App {
         let notify: Notify = Arc::new(move || ctx.request_repaint());
         let hwnd = window_handle(cc);
         let mut startup_toasts: Vec<String> = Vec::new();
+        let (mut keep_store, mut keep_settings) = (None, false);
         let (mut store, mut settings, vault, known, load_error) = if options.demo {
             let mut v = Vault::in_memory();
             v.data = demo::vault();
             (demo::store(), Settings { welcomed: true, ..Default::default() }, Some(v), KnownHosts::in_memory(), None)
         } else {
-            let settings = Settings::load(&crate::paths::settings_file());
-            let (store, store_error) = Store::load_checked(&crate::paths::hosts_file());
+            let settings = Settings::load_checked(&crate::paths::settings_file());
+            let store = Store::load_checked(&crate::paths::hosts_file());
             let known = KnownHosts::load(&crate::paths::known_hosts_file());
-            if let Some(e) = store_error {
-                startup_toasts.push(e);
+            keep_settings = settings.keep_file;
+            if store.keep_file {
+                keep_store = store.message.clone();
             }
+            startup_toasts.extend([&store.message, &settings.message, &known.load_error].into_iter().flatten().cloned());
+            let (store, settings) = (store.value, settings.value);
+            let ctx = cc.egui_ctx.clone();
+            crate::single::on_show(&crate::paths::data_dir(), move || {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            });
             match Vault::open(&crate::paths::vault_file()) {
                 Ok(Opened::Ready(v)) => (store, settings, Some(v), known, None),
                 Ok(Opened::NeedsPassword) => (store, settings, None, known, None),
@@ -210,6 +240,10 @@ impl App {
             hwnd,
             pending_view: options.view.clone(),
             demo_monitor: None,
+            keep_store,
+            keep_settings,
+            quit_confirmed: false,
+            reset_asked: false,
         };
         for t in startup_toasts {
             app.toasts.push(Toast { text: t, error: true, until: f64::MAX });
@@ -238,14 +272,22 @@ impl App {
         if self.demo {
             return;
         }
+        if let Some(e) = &self.keep_store {
+            if !self.toasts.iter().any(|t| &t.text == e) {
+                self.toasts.push(Toast { text: e.clone(), error: true, until: f64::MAX });
+            }
+            return;
+        }
         if let Err(e) = self.store.save(&crate::paths::hosts_file()) {
             self.toasts.push(Toast { text: e, error: true, until: f64::MAX });
         }
     }
 
     pub fn save_settings(&mut self) {
-        if !self.demo && !self.screenshot_mode {
-            let _ = self.settings.save(&crate::paths::settings_file());
+        if !self.demo && !self.screenshot_mode && !self.keep_settings {
+            if let Err(e) = self.settings.save(&crate::paths::settings_file()) {
+                self.toasts.push(Toast { text: format!("Could not save the settings: {e}"), error: true, until: f64::MAX });
+            }
         }
     }
 
@@ -294,7 +336,7 @@ impl App {
         if let Some(h) = self.store.host_mut(&host.id) {
             h.last_used = model::now();
         }
-        Pane { id, host: host.clone(), term, backend, state, conn: None, view: TermView::default(), forwards: Vec::new(), title: None, bell: None }
+        Pane { id, host: host.clone(), term, backend, state, conn: None, view: TermView::default(), forwards: Vec::new(), title: None, bell: None, find: None }
     }
 
     /// Opens a host in a new tab (the main action: double-click a host).
@@ -340,10 +382,13 @@ impl App {
             if let Backend::Ssh(s) = &p.backend {
                 s.close();
             }
-            // Keep the old screen contents visible above the new session.
-            *p = fresh;
+            let old = std::mem::replace(p, fresh);
+            self.prompts.retain(|q| q.pane_id != old.id);
         }
         if let Some(t) = self.tabs.get_mut(tab) {
+            if let Some(s) = &t.sftp {
+                s.cancel_transfers();
+            }
             t.sftp = None;
         }
         self.focus_terminal = true;
@@ -358,6 +403,9 @@ impl App {
             if let Backend::Ssh(s) = &p.backend {
                 s.close();
             }
+        }
+        if let Some(s) = &tab.sftp {
+            s.cancel_transfers();
         }
         self.active = if self.tabs.is_empty() {
             None
@@ -391,6 +439,7 @@ impl App {
             s.close();
         }
         t.focus = 0;
+        self.prompts.retain(|q| q.pane_id != p.id);
     }
 
     /// Sends text to a pane as if typed (history panel "paste", snippets).
@@ -401,6 +450,21 @@ impl App {
             return;
         }
         let body = text.replace("\r\n", "\n");
+        if !run && body.trim_end_matches('\n').contains('\n') {
+            // "Paste" must not run anything. Without bracketed paste every line
+            // break would, so that is asked first, like any other paste.
+            if p.term.lock().unwrap().screen().bracketed_paste() {
+                p.view.tracker.paste(&body);
+                let bytes = super::terminal::paste_bytes(body.trim_end_matches('\n'), true);
+                p.send(&bytes);
+                self.focus_terminal = true;
+            } else {
+                let pane = self.tabs[tab].focus;
+                self.dialog = Some(Dialog::ConfirmPaste { tab, pane, text: Zeroizing::new(body) });
+            }
+            return;
+        }
+        let body = if run { body } else { body.trim_end_matches('\n').to_string() };
         let lines: Vec<&str> = body.split('\n').collect();
         let mut bytes = Vec::new();
         let mut recorded = Vec::new();
@@ -414,7 +478,8 @@ impl App {
             }
         }
         if !run {
-            p.view.tracker.text(text);
+            p.view.tracker.begin(&p.term.lock().unwrap());
+            p.view.tracker.text(&body);
         }
         let host_id = p.host.id.clone();
         p.send(&bytes);
@@ -438,7 +503,10 @@ impl App {
     // ---- Events from sessions --------------------------------------------
 
     fn poll_sessions(&mut self, ctx: &egui::Context) {
+        // Questions nobody waits for any more (the server gave up, the tab was closed).
+        self.prompts.retain(|p| p.is_waiting());
         let mut remember = Vec::new();
+        let mut notices = Vec::new();
         let mut start_forwards: Vec<(usize, usize)> = Vec::new();
         let now = ctx.input(|i| i.time);
         for (ti, tab) in self.tabs.iter_mut().enumerate() {
@@ -456,8 +524,9 @@ impl App {
                 while let Ok(ev) = s.events.try_recv() {
                     match ev {
                         Event::Status(st) => pane.state = PaneState::Connecting(st),
-                        Event::Prompt(p, reply) => self.prompts.push_back(PendingPrompt::new(pane.id, pane.host.display_name(), p, reply)),
+                        Event::Prompt(p, reply) => self.prompts.push_back(PendingPrompt::new(pane.id, pane.host.display_name(), p, reply).saved_host(self.store.host(&pane.host.id).is_some())),
                         Event::Remember(r) => remember.push(r),
+                        Event::Notice(n) => notices.push(n),
                         Event::Connected(c) => {
                             pane.state = PaneState::Connected;
                             pane.conn = Some(c);
@@ -494,18 +563,24 @@ impl App {
                     match ev {
                         Event::Prompt(p, reply) => {
                             let label = self.store.forwards.iter().find(|x| &x.id == rule).map(|x| format!("Port forwarding: {}", x.name)).unwrap_or_default();
-                            self.prompts.push_back(PendingPrompt::new(0, label, p, reply));
+                            self.prompts.push_back(PendingPrompt::new(0, label, p, reply).saved_host(true));
                         }
                         Event::Remember(r) => remember.push(r),
+                        Event::Notice(n) => notices.push(n),
                         _ => {}
                     }
                 }
             }
         }
+        for n in notices {
+            self.toasts.push(Toast { text: n, error: true, until: f64::MAX });
+        }
         if !remember.is_empty() {
             if let Some(v) = &mut self.vault {
                 for r in remember {
                     match r {
+                        // A quick connection has no host to keep the password for.
+                        Remember::Password { host_id, .. } if self.store.host(&host_id).is_none() => {}
                         Remember::Password { host_id, value } => {
                             v.data.passwords.insert(host_id, value.to_string());
                         }
@@ -530,7 +605,7 @@ impl App {
         let (k, shift_tab, next_tab) = ctx.input(|i| {
             let cs = i.modifiers.ctrl && i.modifiers.shift;
             let pick = |key: Key| cs && i.key_pressed(key);
-            let k = [Key::T, Key::W, Key::D, Key::R, Key::B, Key::K].into_iter().find(|&key| pick(key));
+            let k = [Key::T, Key::W, Key::D, Key::R, Key::B, Key::K, Key::F].into_iter().find(|&key| pick(key));
             (k, i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::Tab), i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::Tab))
         });
         let tab_count = self.tabs.len();
@@ -554,12 +629,33 @@ impl App {
                 let f = self.tabs[a].focus;
                 self.reconnect(a, f);
             }
+            (Some(Key::F), Some(a)) => self.open_find(a),
             (Some(Key::B), _) => {
                 self.side_open = !self.side_open;
                 self.settings.side_panel = self.side_open;
                 self.save_settings();
             }
             _ => {}
+        }
+    }
+
+    fn open_find(&mut self, tab: usize) {
+        if let Some(p) = self.tabs.get_mut(tab).and_then(|t| t.focused_mut()) {
+            p.find.get_or_insert_with(Find::default).focus = true;
+        }
+    }
+
+    /// Terminals and tunnels that closing the window would end.
+    fn live_count(&self) -> usize {
+        self.tabs.iter().flat_map(|t| &t.panes).filter(|p| p.live()).count() + self.forwards.values().filter(|f| matches!(f.state(), ssh::FwdState::Running(_))).count()
+    }
+
+    /// Ends running tunnels whose rule was deleted (with its host, or by hand).
+    pub fn drop_orphan_forwards(&mut self) {
+        let rules: HashSet<&str> = self.store.forwards.iter().map(|f| f.id.as_str()).collect();
+        self.forwards.retain(|id, _| rules.contains(id.as_str()));
+        for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            p.forwards.retain(|f| rules.contains(f.rule_id.as_str()));
         }
     }
 
@@ -725,6 +821,12 @@ impl App {
                 }
                 if !pane.forwards.is_empty() {
                     ui.label(RichText::new(Icon::NETWORK.with(&format!("{} forward(s)", pane.forwards.len()))).size(12.0).color(p.muted));
+                    if let Some(e) = pane.forwards.iter().find_map(|f| match f.state() {
+                        ssh::FwdState::Failed(e) => Some(e),
+                        _ => None,
+                    }) {
+                        ui.label(RichText::new(e).size(12.0).color(p.danger));
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (r, c) = pane.term.lock().unwrap().size();
@@ -777,14 +879,25 @@ impl App {
                     cursor_blink: self.settings.cursor_blink && !self.screenshot_mode,
                     record,
                     live,
+                    found: &[],
+                    found_current: None,
                 };
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(Layout::top_down(Align::Min)));
                 let term = pane.term.clone();
+                if let Some(f) = &mut pane.find {
+                    f.refresh(&term, ctx);
+                }
+                let (found, found_current) = pane.find.as_ref().map(|f| (f.matches.as_slice(), f.matches.get(f.current).copied())).unwrap_or_default();
+                let cfg = TermCfg { found, found_current, ..cfg };
                 let out = pane.view.show(&mut child, &term, &cfg, egui::Id::new(("pane", pane.id)), focus_this);
                 if out.focused || out.clicked {
                     tabref.focus = i;
                 }
                 let pane = &mut tabref.panes[i];
+                if pane.find.as_mut().is_some_and(|f| f.bar(&mut child, rect, &p, &term, pane.id)) {
+                    pane.find = None;
+                    self.focus_terminal = true;
+                }
                 // Overlay for connecting / closed states.
                 match &pane.state {
                     PaneState::Connecting(s) => {
@@ -842,6 +955,10 @@ impl App {
                 match a {
                     MenuAction::Reconnect => self.reconnect(tab, i),
                     MenuAction::SplitRight => self.split(tab, None),
+                    MenuAction::Find => {
+                        self.tabs[tab].focus = i;
+                        self.open_find(tab);
+                    }
                     MenuAction::Duplicate => self.duplicate(tab),
                     MenuAction::ClearScrollback => {
                         if let Some(p) = self.tabs[tab].panes.get(i) {
@@ -867,7 +984,10 @@ impl App {
                 if let Some(e) = &self.load_error {
                     ui.add_space(6.0);
                     ui.label(RichText::new(e).color(p.danger));
-                    ui.label(RichText::new(format!("The keychain file is {}. Hosts are still listed, but saved passwords, keys and history are unavailable until it can be read.", crate::paths::vault_file().display())).color(p.muted));
+                    ui.label(RichText::new(format!("The keychain file is {}.", crate::paths::vault_file().display())).color(p.muted));
+                    ui.label(RichText::new("This is normal after moving the data folder to another PC or Windows account: use an encrypted backup to move a keychain. Your hosts are not affected.").color(p.muted));
+                    ui.add_space(14.0);
+                    self.reset_keychain(ui, &p);
                     return;
                 }
                 ui.label(RichText::new("Type your master password to open the keychain.").color(p.muted));
@@ -896,9 +1016,38 @@ impl App {
                     }
                 }
                 ui.add_space(20.0);
-                ui.label(RichText::new("Forgot it? The keychain cannot be recovered without the master password. Hosts stay in hosts.json; delete vault.bin in the data folder to start a new, empty keychain.").size(12.0).color(p.faint));
+                ui.label(RichText::new("Forgot it? The keychain cannot be recovered without the master password. Your hosts are kept if you start with an empty one.").size(12.0).color(p.faint));
+                ui.add_space(6.0);
+                self.reset_keychain(ui, &p);
             });
         });
+    }
+
+    /// The way out when the keychain cannot be opened: set it aside and go on without it.
+    fn reset_keychain(&mut self, ui: &mut egui::Ui, p: &theme::Palette) {
+        if !self.reset_asked {
+            if widgets::button(ui, "Start with an empty keychain…").clicked() {
+                self.reset_asked = true;
+            }
+            return;
+        }
+        ui.label(RichText::new("Saved passwords, keys, snippets and command history will be missing. The old keychain file is kept in the data folder under another name.").color(p.warn));
+        ui.add_space(4.0);
+        if widgets::danger_button(ui, "Start with an empty keychain", true).clicked() {
+            match Vault::start_over(&crate::paths::vault_file()) {
+                Ok((v, kept)) => {
+                    self.vault = Some(v);
+                    self.load_error = None;
+                    self.unlock_error = None;
+                    self.toasts.push(Toast { text: format!("The old keychain was kept as {}.", kept.display()), error: false, until: f64::MAX });
+                }
+                Err(e) => self.toasts.push(Toast { text: e, error: true, until: f64::MAX }),
+            }
+            self.reset_asked = false;
+        }
+        if widgets::button(ui, "Cancel").clicked() {
+            self.reset_asked = false;
+        }
     }
 
     fn toasts(&mut self, ctx: &egui::Context) {
@@ -957,7 +1106,8 @@ impl App {
             "known-hosts" => self.page = Page::KnownHosts,
             "settings" => self.page = Page::Settings,
             "editor" => self.editor = self.store.host("web1").cloned().map(super::hosts::Editor::edit),
-            "terminal" | "split" | "sftp" | "history" => {
+            "locked" => self.vault = None,
+            "terminal" | "split" | "sftp" | "history" | "find" => {
                 self.connect_id("web1");
                 self.connect_id("db1");
                 self.connect_id("stage");
@@ -969,6 +1119,12 @@ impl App {
                 }
                 self.side_open = view != "split";
                 self.tabs[0].side = if view == "sftp" { SideTab::Files } else { SideTab::History };
+                if view == "find" {
+                    self.open_find(0);
+                    if let Some(f) = self.tabs[0].panes[0].find.as_mut() {
+                        f.query = "nginx".into();
+                    }
+                }
                 if view == "sftp" {
                     self.tabs[0].sftp = Some(SftpPanel::demo());
                 }
@@ -1027,6 +1183,87 @@ fn window_handle(cc: &eframe::CreationContext) -> Option<isize> {
     match cc.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
         _ => None,
+    }
+}
+
+impl Find {
+    /// Searches again when the text or the terminal changed (at most a few
+    /// times a second while output streams in).
+    fn refresh(&mut self, term: &Arc<Mutex<Term>>, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let mut t = term.lock().unwrap();
+        let new_query = self.done.as_ref().is_none_or(|(q, _)| *q != self.query);
+        if !new_query && self.done.as_ref().is_some_and(|(_, g)| *g == t.generation) {
+            return;
+        }
+        if !new_query && now - self.searched_at < 0.5 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        self.searched_at = now;
+        self.matches = t.find(&self.query);
+        if new_query {
+            // The newest match first, as when scrolling back by hand.
+            self.current = self.matches.len().saturating_sub(1);
+            if let Some(m) = self.matches.last() {
+                t.show_line(m.line);
+            }
+        }
+        self.current = self.current.min(self.matches.len().saturating_sub(1));
+        self.done = Some((self.query.clone(), t.generation));
+    }
+
+    /// Goes to the next older (or newer) match, around the ends.
+    fn step(&mut self, older: bool, term: &Arc<Mutex<Term>>) {
+        let n = self.matches.len();
+        if n == 0 {
+            return;
+        }
+        self.current = if older { (self.current + n - 1) % n } else { (self.current + 1) % n };
+        let mut t = term.lock().unwrap();
+        t.show_line(self.matches[self.current].line);
+        if let Some((_, g)) = &mut self.done {
+            *g = t.generation; // scrolling is not new output
+        }
+    }
+
+    /// Draws the bar in the pane's corner. Returns true when it should close.
+    fn bar(&mut self, ui: &mut egui::Ui, pane: egui::Rect, p: &theme::Palette, term: &Arc<Mutex<Term>>, id: u64) -> bool {
+        let mut close = false;
+        let w = 380.0_f32.min(pane.width() - 20.0);
+        let area = egui::Rect::from_min_size(pane.right_top() + vec2(-w - 14.0, 10.0), vec2(w, 40.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("find", id)).max_rect(area).layout(Layout::top_down(Align::Min)));
+        Frame::new().fill(p.card).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(10).inner_margin(Margin::symmetric(8, 5)).show(&mut child, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let r = ui.add(egui::TextEdit::singleline(&mut self.query).hint_text(widgets::hint_text(ui, "Find in this terminal")).desired_width((w - 190.0).max(80.0)));
+                if std::mem::take(&mut self.focus) {
+                    r.request_focus();
+                }
+                let (enter, shift, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift, i.key_pressed(Key::Escape)));
+                if r.lost_focus() && enter {
+                    self.step(!shift, term);
+                    r.request_focus();
+                }
+                close |= esc && (r.has_focus() || r.lost_focus());
+                let count = if self.query.is_empty() {
+                    String::new()
+                } else if self.matches.is_empty() {
+                    "none".into()
+                } else {
+                    format!("{} / {}", self.current + 1, self.matches.len())
+                };
+                ui.add_sized(vec2(72.0, 20.0), egui::Label::new(RichText::new(count).size(12.0).color(if self.matches.is_empty() { p.warn } else { p.muted })));
+                if widgets::icon_button(ui, Icon::UP, "Older match (Enter)").clicked() {
+                    self.step(true, term);
+                }
+                if widgets::icon_button(ui, Icon::DOWN, "Newer match (Shift+Enter)").clicked() {
+                    self.step(false, term);
+                }
+                close |= widgets::icon_button(ui, Icon::CLOSE, "Close (Esc)").clicked();
+            });
+        });
+        close
     }
 }
 
@@ -1116,17 +1353,25 @@ impl eframe::App for App {
         self.apply_view(ctx);
         self.poll_sessions(ctx);
         self.auto_lock(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_confirmed && !self.demo && self.settings.confirm_close && self.prompts.is_empty() && self.live_count() > 0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::ConfirmQuit(self.live_count()));
+        }
+        if self.vault.is_none() {
+            self.unlock_screen(ctx);
+            if matches!(self.dialog, Some(Dialog::ConfirmQuit(_))) {
+                super::dialogs::dialogs(self, ctx);
+            }
+            self.toasts(ctx);
+            self.handle_screenshot(ctx);
+            return;
+        }
         // Dropped files go to the SFTP panel of the active tab.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
             if let Some(a) = self.active {
-                super::side::upload_dropped(self, a, dropped);
+                super::side::upload_dropped(self, a, dropped, ctx.input(|i| i.time));
             }
-        }
-        if self.vault.is_none() {
-            self.unlock_screen(ctx);
-            self.handle_screenshot(ctx);
-            return;
         }
         self.shortcuts(ctx);
         self.rail(ctx);

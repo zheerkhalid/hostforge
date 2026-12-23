@@ -12,8 +12,9 @@ pub struct Imported {
     pub host: Host,
     /// A private key file the host uses (imported into the keychain if readable).
     pub identity_file: Option<PathBuf>,
-    /// The alias or `user@host:port` of a jump host, resolved after import.
-    pub jump: Option<String>,
+    /// Jump hosts in the order they are passed, each an alias or
+    /// `user@host:port`; resolved after import.
+    pub jump: Vec<String>,
     /// The alias in the source (ssh config `Host` name or PuTTY session name).
     pub alias: String,
 }
@@ -63,7 +64,7 @@ pub fn parse_ssh_config(text: &str, home: Option<&std::path::Path>) -> Vec<Impor
     // Blocks: (patterns, [(keyword lowercase, value)]). Lines before any Host apply to all.
     let mut blocks: Vec<(Vec<String>, Vec<(String, String)>)> = vec![(vec!["*".into()], vec![])];
     let mut skipping = false;
-    for raw in text.lines() {
+    for raw in text.trim_start_matches('\u{feff}').lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -120,7 +121,7 @@ pub fn parse_ssh_config(text: &str, home: Option<&std::path::Path>) -> Vec<Impor
         } else if cfg.contains_key("identityagent") || cfg.get("forwardagent").is_some_and(|v| v == "yes") {
             host.auth = AuthMethod::Agent;
         }
-        let jump = cfg.get("proxyjump").filter(|v| !v.eq_ignore_ascii_case("none")).map(|v| v.split(',').next().unwrap_or("").trim().to_string());
+        let jump = cfg.get("proxyjump").filter(|v| !v.eq_ignore_ascii_case("none")).map(|v| v.split(',').map(|j| j.trim().trim_start_matches("ssh://").to_string()).filter(|j| !j.is_empty()).collect()).unwrap_or_default();
         host.group = "Imported".into();
         out.push(Imported { host, identity_file, jump, alias });
     }
@@ -188,7 +189,7 @@ pub fn parse_putty(sessions: &[(String, HashMap<String, RegValue>)]) -> Vec<Impo
             host.auth = AuthMethod::Key;
         }
         host.group = "PuTTY".into();
-        out.push(Imported { host, identity_file, jump: None, alias: name });
+        out.push(Imported { host, identity_file, jump: Vec::new(), alias: name });
     }
     out
 }
@@ -309,12 +310,20 @@ Host *
         assert_eq!(web.identity_file.as_deref(), Some(home.join(".ssh/id_ed25519").as_path()));
         let db = &hosts[2];
         assert_eq!(db.host.username, "postgres");
-        assert_eq!(db.jump.as_deref(), Some("web"));
+        assert_eq!(db.jump, ["web"]);
         assert_eq!(db.host.port, 22);
         let app = &hosts[3];
         assert_eq!(app.host.username, "ops");
         assert_eq!(app.host.address, "app.internal");
-        assert_eq!(app.jump.as_deref(), Some("admin@bastion.example.test:2200"));
+        assert_eq!(app.jump, ["admin@bastion.example.test:2200"]);
+    }
+
+    #[test]
+    fn every_hop_of_a_proxyjump_list_is_kept_in_order() {
+        // With a byte-order mark, as Notepad saves it.
+        let l = parse_ssh_config("\u{feff}Host inner\n ProxyJump outer.test, me@middle.test:2200\n", None);
+        assert_eq!(l.len(), 1, "the first line is read");
+        assert_eq!(l[0].jump, ["outer.test", "me@middle.test:2200"]);
     }
 
     #[test]

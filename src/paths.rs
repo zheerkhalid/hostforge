@@ -48,8 +48,29 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        // On the disk before the rename: otherwise a power cut can leave the
+        // new name pointing at an empty file.
+        f.sync_all()?;
+    }
     std::fs::rename(&tmp, path)
+}
+
+/// Renames a file nobody could read to `<name>.damaged` (or `.damaged-2`, …:
+/// an earlier one is never replaced). Returns the new path.
+pub fn set_aside(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    for n in 1..1000 {
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(if n == 1 { ".damaged".to_string() } else { format!(".damaged-{n}") });
+        let aside = PathBuf::from(aside);
+        if !aside.exists() {
+            return std::fs::rename(path, &aside).map(|_| aside);
+        }
+    }
+    Err(std::io::Error::other("too many damaged copies"))
 }
 
 /// The user's home folder (only used to suggest a default path in Import dialogs).

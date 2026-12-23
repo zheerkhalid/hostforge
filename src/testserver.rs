@@ -6,7 +6,7 @@
 
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Server as _, Session, VerifiedPublicKey};
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, MethodKind, MethodSet};
 use russh_sftp::protocol::{Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString, Status, StatusCode, Version};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 
 pub const USER: &str = "tester";
 pub const PASSWORD: &str = "test-password-123";
+/// The one-time code asked for with [`Config::code_after_key`].
+pub const CODE: &str = "424242";
 /// Names the hostile listing adds (see [`Config::hostile_names`]).
 pub const HOSTILE_NAMES: [&str; 6] = ["..\\escaped.txt", "..", "C:\\escaped.txt", "a. ", "CON", "sub/../../escaped.txt"];
 pub const PROMPT: &str = "tester@hostforge-test:~$ ";
@@ -30,11 +32,17 @@ pub struct Config {
     /// Folder listings also show file names a hostile server could send
     /// (`..\\x`, `C:\\x`, `a. `, `CON`…), for the SFTP download tests.
     pub hostile_names: bool,
+    /// Flow-control window offered to the client (bytes); None = the library's default.
+    pub window_size: Option<u32>,
+    /// Answer "no" when a client asks for a shell (a files-only account).
+    pub refuse_shell: bool,
+    /// An accepted key is only the first step: a one-time code is asked next.
+    pub code_after_key: bool,
 }
 
 impl Config {
     pub fn new(root: PathBuf) -> Config {
-        Config { host_key: PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key"), authorized: vec![], root, keyboard_interactive_only: false, hostile_names: false }
+        Config { host_key: PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("key"), authorized: vec![], root, keyboard_interactive_only: false, hostile_names: false, window_size: None, refuse_shell: false, code_after_key: false }
     }
 }
 
@@ -58,13 +66,17 @@ pub async fn start(cfg: Config) -> std::io::Result<TestServer> {
     let port = listener.local_addr()?.port();
     let host_key = cfg.host_key.public_key().clone();
     let root = cfg.root.clone();
-    let sconfig = Arc::new(server::Config {
+    let mut sconfig = server::Config {
         keys: vec![cfg.host_key.clone()],
         auth_rejection_time: std::time::Duration::from_millis(50),
         auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
         inactivity_timeout: Some(std::time::Duration::from_secs(120)),
         ..Default::default()
-    });
+    };
+    if let Some(w) = cfg.window_size {
+        sconfig.window_size = w;
+    }
+    let sconfig = Arc::new(sconfig);
     let mut srv = Srv { cfg: Arc::new(cfg) };
     let task = tokio::spawn(async move {
         let running = srv.run_on_socket(sconfig, &listener);
@@ -81,7 +93,7 @@ struct Srv {
 impl server::Server for Srv {
     type Handler = Conn;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Conn {
-        Conn { cfg: self.cfg.clone(), channels: Arc::new(Mutex::new(HashMap::new())), shells: HashMap::new() }
+        Conn { cfg: self.cfg.clone(), channels: Arc::new(Mutex::new(HashMap::new())), shells: HashMap::new(), key_ok: false, listeners: HashMap::new() }
     }
 }
 
@@ -98,6 +110,10 @@ struct Conn {
     cfg: Arc<Config>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     shells: HashMap<ChannelId, Shell>,
+    /// The key was accepted and a one-time code is still missing.
+    key_ok: bool,
+    /// Remote forwards this connection asked for, by port.
+    listeners: HashMap<u32, tokio::task::JoinHandle<()>>,
 }
 
 fn out(session: &mut Session, ch: ChannelId, s: &str) {
@@ -116,6 +132,18 @@ impl server::Handler for Conn {
     }
 
     async fn auth_keyboard_interactive<'a>(&'a mut self, user: &str, _submethods: &str, response: Option<server::Response<'a>>) -> Result<Auth, Self::Error> {
+        if self.key_ok {
+            return Ok(match response {
+                None => Auth::Partial { name: "".into(), instructions: "".into(), prompts: vec![("Verification code: ".into(), false)].into() },
+                Some(mut r) => {
+                    if r.next().is_some_and(|b| b == CODE.as_bytes()) {
+                        Auth::Accept
+                    } else {
+                        Auth::reject()
+                    }
+                }
+            });
+        }
         if !self.cfg.keyboard_interactive_only {
             return Ok(Auth::reject());
         }
@@ -130,6 +158,10 @@ impl server::Handler for Conn {
 
     async fn auth_publickey(&mut self, user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
         let ok = user == USER && self.cfg.authorized.iter().any(|k| k.key_data() == key.public_key.key_data());
+        if ok && self.cfg.code_after_key {
+            self.key_ok = true;
+            return Ok(Auth::Reject { proceed_with_methods: Some(MethodSet::from(&[MethodKind::KeyboardInteractive][..])), partial_success: true });
+        }
         Ok(if ok { Auth::Accept } else { Auth::reject() })
     }
 
@@ -154,7 +186,16 @@ impl server::Handler for Conn {
     }
 
     async fn shell_request(&mut self, ch: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        if self.cfg.refuse_shell {
+            let _ = session.channel_failure(ch);
+            return Ok(());
+        }
         self.shells.entry(ch).or_default();
+        // The shell is answered in `data`. The library also queues everything on
+        // the channel; unread, that queue fills up and the server stops.
+        if let Some(mut channel) = self.channels.lock().unwrap().remove(&ch) {
+            tokio::spawn(async move { while channel.wait().await.is_some() {} });
+        }
         let _ = session.channel_success(ch);
         out(session, ch, &format!("Welcome to the HostForge test server.\r\n{PROMPT}"));
         Ok(())
@@ -296,7 +337,7 @@ impl server::Handler for Conn {
         *port = bound;
         let handle = session.handle();
         let address = address.to_string();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             while let Ok((mut tcp, peer)) = listener.accept().await {
                 let handle = handle.clone();
                 let address = address.clone();
@@ -308,8 +349,55 @@ impl server::Handler for Conn {
                 });
             }
         });
+        self.listeners.insert(bound, task);
         Ok(true)
     }
+
+    async fn cancel_tcpip_forward(&mut self, _address: &str, port: u32, _session: &mut Session) -> Result<bool, Self::Error> {
+        Ok(self.listeners.remove(&port).map(|t| t.abort()).is_some())
+    }
+}
+
+/// A TCP relay on 127.0.0.1 in front of a server, whose connections a test can cut.
+pub struct Proxy {
+    pub port: u16,
+    open: Arc<std::sync::atomic::AtomicUsize>,
+    cut: tokio::sync::watch::Sender<bool>,
+}
+
+impl Proxy {
+    /// Connections open right now.
+    pub fn open(&self) -> usize {
+        self.open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// Drops every connection, like a network that goes away.
+    pub fn cut(&self) {
+        let _ = self.cut.send(true);
+    }
+}
+
+pub async fn cuttable_proxy(to: u16) -> std::io::Result<Proxy> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = l.local_addr()?.port();
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (cut, rx) = tokio::sync::watch::channel(false);
+    let count = open.clone();
+    tokio::spawn(async move {
+        while let Ok((mut a, _)) = l.accept().await {
+            let (count, mut rx) = (count.clone(), rx.clone());
+            tokio::spawn(async move {
+                let Ok(mut b) = tokio::net::TcpStream::connect(("127.0.0.1", to)).await else { return };
+                count.fetch_add(1, SeqCst);
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut a, &mut b) => {}
+                    _ = rx.wait_for(|c| *c) => {}
+                }
+                count.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+    Ok(Proxy { port, open, cut })
 }
 
 // ---------------------------------------------------------------------------

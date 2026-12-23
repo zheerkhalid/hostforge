@@ -77,12 +77,24 @@ fn parse_pattern(p: &str) -> Option<(String, u16)> {
 pub struct KnownHosts {
     path: PathBuf,
     pub entries: Vec<Entry>,
+    /// Lines HostForge does not use (`@revoked`, hashed names, damaged lines);
+    /// written back as they were.
+    other: Vec<String>,
+    /// The file exists but could not be opened. No server can be checked then,
+    /// so every connection is refused rather than shown as a "first" one.
+    pub load_error: Option<String>,
 }
 
 impl KnownHosts {
     pub fn load(path: &Path) -> KnownHosts {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        KnownHosts { path: path.to_path_buf(), entries: parse(&text) }
+        let mut k = KnownHosts { path: path.to_path_buf(), ..Default::default() };
+        match std::fs::read(path) {
+            // Lossy: one odd byte in a comment must not hide every trusted key.
+            Ok(b) => (k.entries, k.other) = parse_all(&String::from_utf8_lossy(&b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => k.load_error = Some(format!("The list of trusted server keys ({}) could not be opened: {e}. HostForge does not connect without it. Fix the problem and start HostForge again.", path.display())),
+        }
+        k
     }
 
     pub fn in_memory() -> KnownHosts {
@@ -137,31 +149,55 @@ impl KnownHosts {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
+        if let Some(e) = &self.load_error {
+            return Err(e.clone());
+        }
         let mut text = String::from("# HostForge trusted server keys. One line per key: host algorithm key comment\n");
         for e in &self.entries {
             text.push_str(&format!("{} {} {} {}\n", e.pattern(), e.algorithm, e.base64, e.comment));
+        }
+        for l in &self.other {
+            text.push_str(l);
+            text.push('\n');
         }
         crate::paths::write_atomic(&self.path, text.as_bytes()).map_err(|e| format!("Could not save the trusted server keys: {e}"))
     }
 }
 
 pub fn parse(text: &str) -> Vec<Entry> {
+    parse_all(text).0
+}
+
+/// The entries, and the lines that are not entries (without comments).
+fn parse_all(text: &str) -> (Vec<Entry>, Vec<String>) {
     let mut out = Vec::new();
-    for line in text.lines() {
+    let mut other = Vec::new();
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('@') || line.starts_with('|') {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('@') || line.starts_with('|') {
+            other.push(line.to_string());
             continue;
         }
         let mut parts = line.splitn(4, char::is_whitespace);
-        let (Some(hosts), Some(alg), Some(b64)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let (Some(hosts), Some(alg), Some(b64)) = (parts.next(), parts.next(), parts.next()) else {
+            other.push(line.to_string());
+            continue;
+        };
         let comment = parts.next().unwrap_or("").trim().to_string();
+        let before = out.len();
         for p in hosts.split(',') {
             if let Some((host, port)) = parse_pattern(p).filter(|(h, _)| valid_host(h)) {
                 out.push(Entry { host: host.to_lowercase(), port, algorithm: alg.into(), base64: b64.into(), comment: comment.clone() });
             }
         }
+        if out.len() == before {
+            other.push(line.to_string());
+        }
     }
-    out
+    (out, other)
 }
 
 fn date_today() -> String {
@@ -228,6 +264,41 @@ mod tests {
         assert_eq!(again, kh.entries.iter().map(|e| Entry { comment: String::new(), ..e.clone() }).collect::<Vec<_>>());
         // A hand-edited line with a wildcard or marker never matches anything.
         assert!(parse("*.test ssh-ed25519 AAAA\n@revoked h ssh-ed25519 AAAA\n").is_empty());
+    }
+
+    #[test]
+    fn odd_bytes_and_unused_lines_do_not_lose_trust() {
+        let dir = std::env::temp_dir().join(format!("hostforge-kh-odd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("known_hosts");
+        let k = key();
+        let mut text = format!("@revoked bad.test ssh-ed25519 AAAA\nh.test {} caf", k.to_openssh().unwrap()).into_bytes();
+        text.extend([0xe9, b'\n']); // "café" saved as ANSI
+        std::fs::write(&p, text).unwrap();
+        let mut kh = KnownHosts::load(&p);
+        assert_eq!(kh.check("h.test", 22, &k), Status::Trusted);
+        assert!(matches!(kh.check("h.test", 22, &key()), Status::Changed { .. }), "a changed key must not look like a first connection");
+        kh.add("new.test", 22, &k, false).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains("@revoked bad.test"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_list_that_cannot_be_opened_is_reported_and_kept() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("hostforge-kh-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("known_hosts");
+        KnownHosts::load(&p).add("h.test", 22, &key(), false).unwrap();
+        let before = std::fs::read(&p).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        let mut kh = KnownHosts::load(&p);
+        assert!(kh.load_error.is_some());
+        drop(held);
+        assert!(kh.add("other.test", 22, &key(), false).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -192,7 +192,7 @@ pub fn snippets(app: &mut App, ui: &mut egui::Ui) {
 
 pub fn forwarding(app: &mut App, ui: &mut egui::Ui) {
     let p = pal(ui);
-    widgets::page_header(ui, "Port forwarding", "Reach services through your servers (local) or expose a port of this PC on a server (remote).", |ui| {
+    widgets::page_header(ui, "Port forwarding", "Reach services through your servers (local), expose a port of this PC on a server (remote), or send a browser through a server (dynamic, SOCKS5).", |ui| {
         if widgets::primary_button(ui, &Icon::ADD.with("New rule"), !app.store.hosts.is_empty()).clicked() {
             let host_id = app.store.hosts.first().map(|h| h.id.clone()).unwrap_or_default();
             app.dialog = Some(Dialog::ForwardEdit(Forward { host_id, ..Default::default() }, true));
@@ -211,7 +211,10 @@ pub fn forwarding(app: &mut App, ui: &mut egui::Ui) {
         for r in &rules {
             let host = app.store.host(&r.host_id).map(|h| h.display_name()).unwrap_or_else(|| "(missing host)".into());
             let running = app.forwards.get(&r.id);
-            let tab_running = app.tabs.iter().flat_map(|t| t.panes.iter()).any(|pn| pn.host.id == r.host_id && !pn.forwards.is_empty() && r.with_terminal);
+            // The same rule may run with a terminal tab instead.
+            let in_tab = app.tabs.iter().flat_map(|t| &t.panes).flat_map(|pn| &pn.forwards).find(|f| f.rule_id == r.id);
+            let from_tab = running.is_none() && in_tab.is_some();
+            let running = running.or(in_tab);
             let state = running.map(|f| f.state());
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -219,14 +222,18 @@ pub fn forwarding(app: &mut App, ui: &mut egui::Ui) {
                         Some(FwdState::Running(s)) => (p.ok, s.clone()),
                         Some(FwdState::Starting(s)) => (p.warn, s.clone()),
                         Some(FwdState::Failed(e)) => (p.danger, e.clone()),
-                        Some(FwdState::Stopped) | None if tab_running => (p.ok, "Running with the host's terminal tab".into()),
                         _ => (p.faint, "Stopped".into()),
                     };
+                    let text = if from_tab { format!("{text} (with the host's terminal tab)") } else { text };
                     widgets::dot(ui, color, 10.0);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(if r.name.is_empty() { "Unnamed rule" } else { &r.name }).font(semibold(15.0)));
-                            widgets::tag(ui, if r.kind == ForwardKind::Local { "local (-L)" } else { "remote (-R)" });
+                            widgets::tag(ui, match r.kind {
+                                ForwardKind::Local => "local (-L)",
+                                ForwardKind::Remote => "remote (-R)",
+                                ForwardKind::Dynamic => "dynamic (-D)",
+                            });
                             widgets::tag(ui, &host);
                             if r.with_terminal {
                                 widgets::tag(ui, "with terminal");
@@ -274,6 +281,9 @@ pub fn forwarding(app: &mut App, ui: &mut egui::Ui) {
         if let Some(f) = app.forwards.remove(&id) {
             f.stop();
         }
+        for pn in app.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+            pn.forwards.retain(|f| f.rule_id != id); // dropping it stops it
+        }
     }
     if let Some(r) = edit {
         app.dialog = Some(Dialog::ForwardEdit(r, false));
@@ -283,6 +293,7 @@ pub fn forwarding(app: &mut App, ui: &mut egui::Ui) {
             f.stop();
         }
         app.store.forwards.retain(|f| f.id != id);
+        app.drop_orphan_forwards();
         app.save_store();
     }
 }
@@ -331,7 +342,10 @@ pub fn known_hosts(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     if let Some(i) = remove {
-        let _ = app.known.lock().unwrap().remove(i);
+        let r = app.known.lock().unwrap().remove(i);
+        if let Err(e) = r {
+            app.toast(ui.ctx(), e, true);
+        }
     }
 }
 
@@ -400,10 +414,10 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             widgets::setting_row(ui, "Scrollback", "Lines kept above the screen in each tab (new tabs).", |ui| {
                 changed |= ui.add(egui::DragValue::new(&mut app.settings.scrollback).range(500..=crate::term::MAX_SCROLLBACK).speed(100.0).suffix(" lines")).changed();
             });
-            widgets::setting_row(ui, "Ask before closing a connected tab", "", |ui| {
+            widgets::setting_row(ui, "Ask before closing connected tabs", "Also asks when you close the window while servers are connected.", |ui| {
                 changed |= ui.checkbox(&mut app.settings.confirm_close, "").changed();
             });
-            widgets::small(ui, "Shortcuts: Ctrl+C copies when text is selected (otherwise it interrupts) · Ctrl+V pastes · Shift+PgUp/PgDn scroll · Ctrl+Tab next tab · Ctrl+Shift+T new tab · Ctrl+Shift+W close · Ctrl+Shift+D split · Ctrl+Shift+R reconnect · Ctrl+Shift+B side panel.");
+            widgets::small(ui, "Shortcuts: Ctrl+C copies when text is selected (otherwise it interrupts) · Ctrl+V pastes · Shift+PgUp/PgDn scroll · Ctrl+Tab next tab · Ctrl+Shift+T new tab · Ctrl+Shift+W close · Ctrl+Shift+D split · Ctrl+Shift+F find · Ctrl+Shift+R reconnect · Ctrl+Shift+B side panel.");
         });
         ui.add_space(8.0);
         widgets::section(ui, "Privacy and security");

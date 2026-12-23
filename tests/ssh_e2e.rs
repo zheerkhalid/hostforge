@@ -31,6 +31,7 @@ fn answer(p: &Prompt, password: &str) -> Answer {
     match p {
         Prompt::HostKey { changed: None, .. } => Answer::Yes,
         Prompt::HostKey { changed: Some(_), .. } => Answer::No,
+        Prompt::Username { .. } => Answer::Secret { value: Zeroizing::new(USER.into()), remember: false },
         Prompt::Password { .. } | Prompt::Passphrase { .. } => Answer::Secret { value: Zeroizing::new(password.into()), remember: true },
         Prompt::Interactive { prompts, .. } => Answer::Many(prompts.iter().map(|_| Zeroizing::new(password.to_string())).collect()),
     }

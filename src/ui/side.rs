@@ -25,6 +25,8 @@ enum Msg {
     Listed(String, Vec<Entry>),
     Error(String),
     Done(String),
+    /// A link was double-clicked: its name, and whether it leads to a folder.
+    Link(String, bool),
 }
 
 pub struct Transfer {
@@ -108,6 +110,26 @@ impl SftpPanel {
         p.transfers[0].progress.total.store(48_311_202, Ordering::Relaxed);
         p.transfers[0].progress.done.store(31_402_281, Ordering::Relaxed);
         p
+    }
+
+    /// Stops running transfers (their tab is closing).
+    pub fn cancel_transfers(&self) {
+        for t in &self.transfers {
+            t.progress.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Asks the server whether a link leads to a folder; the answer opens or downloads it.
+    fn follow(&self, name: String, notify: &ssh::Notify) {
+        let Some(s) = self.session.clone() else { return };
+        let (tx, notify, path) = (self.tx.clone(), notify.clone(), sftp::join(&self.path, &name));
+        ssh::runtime().spawn(async move {
+            let _ = tx.send(match s.metadata(path.as_str()).await {
+                Ok(m) => Msg::Link(name, m.is_dir()),
+                Err(e) => Msg::Error(format!("The link {name} leads nowhere ({e}).")),
+            });
+            notify();
+        });
     }
 
     fn list(&mut self, path: String, notify: &ssh::Notify) {
@@ -200,7 +222,8 @@ impl SftpPanel {
         });
     }
 
-    fn poll(&mut self, notify: &ssh::Notify) -> Option<String> {
+    /// Handles answers from the server. `linked` is set to a link to a file, to be downloaded.
+    fn poll(&mut self, notify: &ssh::Notify, linked: &mut Option<String>) -> Option<String> {
         let mut toast = None;
         while let Ok(m) = self.rx.try_recv() {
             match m {
@@ -219,6 +242,8 @@ impl SftpPanel {
                     self.loading = false;
                     self.error = Some(e);
                 }
+                Msg::Link(name, true) => self.list(sftp::join(&self.path, &name), notify),
+                Msg::Link(name, false) => *linked = Some(name),
                 Msg::Done(msg) => {
                     if !msg.is_empty() {
                         toast = Some(msg);
@@ -237,7 +262,7 @@ fn upload_clashes(files: &[PathBuf], entries: &[Entry]) -> Vec<String> {
     files.iter().filter_map(|f| f.file_name().map(|n| n.to_string_lossy().to_string())).filter(|n| entries.iter().any(|e| &e.name == n)).collect()
 }
 
-pub fn upload_dropped(app: &mut App, tab: usize, files: Vec<PathBuf>) {
+pub fn upload_dropped(app: &mut App, tab: usize, files: Vec<PathBuf>, now: f64) {
     let notify = app.notify.clone();
     let Some(t) = app.tabs.get_mut(tab) else { return };
     match &mut t.sftp {
@@ -248,7 +273,7 @@ pub fn upload_dropped(app: &mut App, tab: usize, files: Vec<PathBuf>) {
         }
         _ => {
             let ctx_msg = "Open the Files panel of a connected tab, then drop files on it to upload them.";
-            app.toasts.push(super::app::Toast { text: ctx_msg.into(), error: false, until: 0.0 });
+            app.toasts.push(super::app::Toast { text: ctx_msg.into(), error: false, until: now + 6.0 });
         }
     }
 }
@@ -436,7 +461,10 @@ fn files(app: &mut App, ui: &mut egui::Ui, tab: usize) {
         if app.demo {
             app.tabs[tab].sftp = Some(SftpPanel::demo());
         } else if let Some(c) = conn {
-            app.tabs[tab].sftp = Some(SftpPanel::open(c, notify.clone()));
+            let mut fresh = SftpPanel::open(c, notify.clone());
+            // Switching between the panes of a split: transfers go on, and stay listed.
+            fresh.transfers = app.tabs[tab].sftp.take().map(|old| old.transfers).unwrap_or_default();
+            app.tabs[tab].sftp = Some(fresh);
         } else {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
@@ -448,7 +476,8 @@ fn files(app: &mut App, ui: &mut egui::Ui, tab: usize) {
     }
     let mut toast = None;
     let Some(panel) = app.tabs[tab].sftp.as_mut() else { return };
-    if let Some(t) = panel.poll(&notify) {
+    let mut download: Option<String> = None;
+    if let Some(t) = panel.poll(&notify, &mut download) {
         toast = Some(t);
     }
     // Toolbar
@@ -581,7 +610,7 @@ fn files(app: &mut App, ui: &mut egui::Ui, tab: usize) {
     // Listing
     let transfers_h = if panel.transfers.is_empty() { 0.0 } else { 30.0 + 34.0 * panel.transfers.len().min(4) as f32 };
     let mut open_dir = None;
-    let mut download: Option<String> = None;
+    let mut follow: Option<String> = None;
     egui::ScrollArea::vertical().max_height(ui.available_height() - transfers_h - 26.0).auto_shrink([false, false]).show(ui, |ui| {
         if panel.loading {
             ui.add(egui::Spinner::new().color(p.accent));
@@ -594,7 +623,7 @@ fn files(app: &mut App, ui: &mut egui::Ui, tab: usize) {
             } else if resp.hovered() {
                 ui.painter().rect_filled(rect, 5.0, p.hover);
             }
-            let icon = if e.is_dir { Icon::FOLDER } else { Icon::DOCUMENT };
+            let icon = if e.is_dir { Icon::FOLDER } else if e.is_link { Icon::LINK } else { Icon::DOCUMENT };
             ui.painter().text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, icon.glyph(), egui::FontId::proportional(15.0), if e.is_dir { p.warn } else { p.muted });
             let name_rect = egui::Rect::from_min_max(rect.min + vec2(28.0, 0.0), egui::pos2(rect.right() - 80.0, rect.bottom()));
             let g = ui.painter().layout_no_wrap(e.name.clone(), egui::FontId::proportional(13.0), p.text);
@@ -608,6 +637,8 @@ fn files(app: &mut App, ui: &mut egui::Ui, tab: usize) {
             if resp.double_clicked() {
                 if e.is_dir {
                     open_dir = Some(sftp::join(&panel.path, &e.name));
+                } else if e.is_link {
+                    follow = Some(e.name.clone());
                 } else {
                     download = Some(e.name.clone());
                 }
@@ -644,6 +675,9 @@ fn files(app: &mut App, ui: &mut egui::Ui, tab: usize) {
         if !panel.demo {
             panel.list(d, &notify);
         }
+    }
+    if let Some(name) = follow {
+        panel.follow(name, &notify);
     }
     if let Some(name) = download {
         if !panel.demo {

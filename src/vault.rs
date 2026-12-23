@@ -144,6 +144,26 @@ impl VaultData {
         }
     }
 
+    /// Adds another list of commands (from a backup), by time.
+    pub fn merge_history(&mut self, host_id: &str, other: &[HistoryEntry]) {
+        if other.is_empty() {
+            return;
+        }
+        let list = self.history.entry(host_id.to_string()).or_default();
+        for o in other {
+            match list.iter_mut().find(|e| e.cmd == o.cmd) {
+                Some(e) => {
+                    e.last = e.last.max(o.last);
+                    e.count = e.count.max(o.count);
+                }
+                None => list.push(o.clone()),
+            }
+        }
+        list.sort_by_key(|e| e.last);
+        let extra = list.len().saturating_sub(HISTORY_LIMIT);
+        list.drain(..extra);
+    }
+
     pub fn clear_history(&mut self, host_id: Option<&str>) {
         match host_id {
             Some(id) => {
@@ -233,7 +253,7 @@ impl Vault {
 
     /// Turns the master password on (Some) or off (None, back to DPAPI), then saves.
     pub fn set_master_password(&mut self, password: Option<&str>, kdf: KdfParams) -> Result<(), String> {
-        self.mode = match password {
+        let mode = match password {
             Some(pw) => {
                 if pw.chars().count() < 8 {
                     return Err("Use at least 8 characters for the master password.".into());
@@ -244,7 +264,17 @@ impl Vault {
             }
             None => Mode::Dpapi,
         };
-        self.save()
+        let before = std::mem::replace(&mut self.mode, mode);
+        // If it could not be saved, the file still has the old protection, and
+        // later saves must not quietly switch to a password reported as failed.
+        self.save().inspect_err(|_| self.mode = before)
+    }
+
+    /// Starts over with an empty keychain. The file that cannot be opened is
+    /// kept under another name; returns that name.
+    pub fn start_over(path: &Path) -> Result<(Vault, PathBuf), String> {
+        let aside = crate::paths::set_aside(path).map_err(|e| format!("Could not rename the keychain file: {e}"))?;
+        Ok((Vault::new(path), aside))
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -315,6 +345,31 @@ mod tests {
         // Back to DPAPI.
         v2.set_master_password(None, KdfParams::TEST).unwrap();
         assert!(matches!(Vault::open(&p).unwrap(), Opened::Ready(_)));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_keychain_that_cannot_be_opened_is_kept_when_starting_over() {
+        let p = temp("damaged");
+        std::fs::write(&p, b"HFV1\x01 not DPAPI data").unwrap();
+        assert!(Vault::open(&p).is_err());
+        let (mut v, aside) = Vault::start_over(&p).unwrap();
+        assert_eq!(std::fs::read(&aside).unwrap(), b"HFV1\x01 not DPAPI data");
+        v.data.record("h", "ls");
+        v.save().unwrap();
+        assert!(matches!(Vault::open(&p).unwrap(), Opened::Ready(_)));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_password_change_is_undone() {
+        let p = temp("pwfail");
+        let mut v = Vault::new(&p);
+        v.save().unwrap();
+        // The temporary file cannot be created: a folder has its name.
+        std::fs::create_dir_all(p.with_extension("tmp")).unwrap();
+        assert!(v.set_master_password(Some("a long master password"), KdfParams::TEST).is_err());
+        assert!(!v.has_master_password());
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 

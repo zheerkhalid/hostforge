@@ -130,6 +130,8 @@ pub enum ForwardKind {
     Local,
     /// A port on the server reaches a host:port seen from this PC (`ssh -R`).
     Remote,
+    /// A SOCKS5 proxy on this PC; each connection says where it goes (`ssh -D`).
+    Dynamic,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -166,6 +168,7 @@ impl Default for Forward {
 impl Forward {
     pub fn describe(&self) -> String {
         match self.kind {
+            ForwardKind::Dynamic => format!("SOCKS5 proxy {}:{} → anywhere (via server)", self.bind_addr, self.bind_port),
             ForwardKind::Local => format!("{}:{} → {}:{} (via server)", self.bind_addr, self.bind_port, self.dest_host, self.dest_port),
             ForwardKind::Remote => format!("server {}:{} → {}:{} (this PC)", self.bind_addr, self.bind_port, self.dest_host, self.dest_port),
         }
@@ -183,12 +186,12 @@ pub struct Store {
 
 impl Store {
     pub fn load(path: &std::path::Path) -> Store {
-        Store::load_checked(path).0
+        Store::load_checked(path).value
     }
     /// Loads the hosts. A file that cannot be parsed is renamed to
     /// `hosts.json.damaged` (and the message says so) instead of being
     /// overwritten by an empty list at the next save.
-    pub fn load_checked(path: &std::path::Path) -> (Store, Option<String>) {
+    pub fn load_checked(path: &std::path::Path) -> Loaded<Store> {
         load_or_set_aside(path, "hosts")
     }
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
@@ -247,27 +250,31 @@ impl Store {
     }
 }
 
+/// What was read from a file.
+pub struct Loaded<T> {
+    pub value: T,
+    /// Something went wrong; shown to the user.
+    pub message: Option<String>,
+    /// The file is still there but could not be read (locked, no permission):
+    /// saving now would replace it with less than it holds.
+    pub keep_file: bool,
+}
+
 /// Reads a JSON file. A missing file gives the default. A damaged one is
 /// renamed to `<name>.damaged` so the next save cannot destroy it.
-fn load_or_set_aside<T: Default + serde::de::DeserializeOwned>(path: &std::path::Path, what: &str) -> (T, Option<String>) {
+fn load_or_set_aside<T: Default + serde::de::DeserializeOwned>(path: &std::path::Path, what: &str) -> Loaded<T> {
+    let fail = |message: String, keep_file: bool| Loaded { value: T::default(), message: Some(message), keep_file };
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
-        Err(_) => return (T::default(), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded { value: T::default(), message: None, keep_file: false },
+        Err(e) => return fail(format!("The {what} file {} could not be opened ({e}). HostForge will not write to it, so nothing in it is lost. Close HostForge, fix the problem and start it again.", path.display()), true),
     };
     match serde_json::from_slice(&bytes) {
-        Ok(v) => (v, None),
-        Err(_) => {
-            let mut aside = path.as_os_str().to_owned();
-            aside.push(".damaged");
-            let aside = std::path::PathBuf::from(aside);
-            let moved = std::fs::rename(path, &aside).is_ok();
-            let msg = if moved {
-                format!("The {what} file could not be read. It was kept as {} and HostForge started without it.", aside.display())
-            } else {
-                format!("The {what} file {} could not be read.", path.display())
-            };
-            (T::default(), Some(msg))
-        }
+        Ok(value) => Loaded { value, message: None, keep_file: false },
+        Err(_) => match crate::paths::set_aside(path) {
+            Ok(aside) => fail(format!("The {what} file could not be read. It was kept as {} and HostForge started without it.", aside.display()), false),
+            Err(_) => fail(format!("The {what} file {} could not be read. HostForge will not write to it.", path.display()), true),
+        },
     }
 }
 
@@ -324,9 +331,12 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &std::path::Path) -> Settings {
-        let (mut s, _) = load_or_set_aside::<Settings>(path, "settings");
-        s.sanitize();
-        s
+        Settings::load_checked(path).value
+    }
+    pub fn load_checked(path: &std::path::Path) -> Loaded<Settings> {
+        let mut l = load_or_set_aside::<Settings>(path, "settings");
+        l.value.sanitize();
+        l
     }
     /// Keeps hand-edited values in the ranges the Settings page allows.
     pub fn sanitize(&mut self) {
@@ -374,19 +384,42 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("hosts.json");
         std::fs::write(&p, b"{ \"hosts\": [ broken").unwrap();
-        let (store, msg) = Store::load_checked(&p);
-        assert!(store.hosts.is_empty());
-        assert!(msg.is_some());
+        let l = Store::load_checked(&p);
+        assert!(l.value.hosts.is_empty() && !l.keep_file);
+        assert!(l.message.is_some());
         assert!(!p.exists());
         assert_eq!(std::fs::read(dir.join("hosts.json.damaged")).unwrap(), b"{ \"hosts\": [ broken");
         // Missing file: no message.
-        assert!(Store::load_checked(&p).1.is_none());
+        assert!(Store::load_checked(&p).message.is_none());
+        // A second damaged file does not replace the first one kept.
+        std::fs::write(&p, b"second").unwrap();
+        Store::load_checked(&p);
+        assert_eq!(std::fs::read(dir.join("hosts.json.damaged")).unwrap(), b"{ \"hosts\": [ broken");
+        assert_eq!(std::fs::read(dir.join("hosts.json.damaged-2")).unwrap(), b"second");
         // Out-of-range settings are pulled back.
         let sp = dir.join("settings.json");
         std::fs::write(&sp, br#"{"scrollback": 999999999, "font_size": 900.0}"#).unwrap();
         let s = Settings::load(&sp);
         assert_eq!(s.scrollback, crate::term::MAX_SCROLLBACK);
         assert_eq!(s.font_size, 32.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_opened_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("hostforge-model-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hosts.json");
+        std::fs::write(&p, br#"{"hosts":[{"name":"kept"}]}"#).unwrap();
+        // Another program holds the file (an antivirus scan, a sync tool).
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        let l = Store::load_checked(&p);
+        assert!(l.keep_file, "the caller must not save over it");
+        assert!(l.message.is_some());
+        drop(held);
+        assert_eq!(Store::load(&p).hosts[0].name, "kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

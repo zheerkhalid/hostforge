@@ -1,6 +1,6 @@
 [package]
 name = "hostforge"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "HostForge - SSH client and host manager for Windows: saved hosts, encrypted keychain, tabs, command history, SFTP and port forwarding"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -54,6 +54,7 @@ features = [
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ]
 

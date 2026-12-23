@@ -10,13 +10,30 @@
 //!   command is read back from the screen (the text after the prompt).
 
 use crate::term::Term;
+use std::time::{Duration, Instant};
 
 #[derive(Default, Debug)]
 pub struct LineTracker {
     buf: String,
     /// The line was changed in ways the buffer cannot follow (arrows, Tab, Ctrl+R…).
     edited: bool,
+    /// Where the cursor was when the line's first character was typed.
+    anchor: Option<(u16, u16)>,
+    waiting: Vec<Unechoed>,
 }
+
+/// A line whose Enter was pressed before the server had echoed all of it (a
+/// slow connection, a fast typist). It is recorded only if it still appears
+/// on screen, exactly where it was typed: hidden input never does.
+#[derive(Debug)]
+struct Unechoed {
+    typed: String,
+    row: u16,
+    col: u16,
+    until: Instant,
+}
+
+const ECHO_WAIT: Duration = Duration::from_secs(5);
 
 fn looks_secret(row: &str) -> bool {
     let l = row.to_lowercase();
@@ -63,6 +80,28 @@ pub fn after_prompt(row: &str) -> Option<String> {
 }
 
 impl LineTracker {
+    /// Call before input is added: remembers where a new line starts.
+    pub fn begin(&mut self, term: &Term) {
+        if self.buf.is_empty() && !self.edited {
+            self.anchor = Some(term.screen().cursor_position());
+        }
+    }
+    /// Commands whose echo has arrived since Enter was pressed.
+    pub fn arrived(&mut self, term: &Term) -> Vec<String> {
+        let now = Instant::now();
+        let mut done = Vec::new();
+        self.waiting.retain(|w| {
+            if echoed_at(term, w) {
+                done.push(w.typed.clone());
+                return false;
+            }
+            now < w.until
+        });
+        done
+    }
+    pub fn is_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
     pub fn text(&mut self, s: &str) {
         self.buf.push_str(s);
     }
@@ -116,12 +155,30 @@ impl LineTracker {
             // echoed (a hidden prompt: password, `read -s`) and is never kept,
             // even if the same text happens to appear elsewhere on the line.
             if !before.trim_end().ends_with(typed) {
+                if let Some((row, col)) = self.anchor.filter(|_| typed.chars().count() > 1) {
+                    let lead = (buf.chars().count() - buf.trim_start().chars().count()) as u16;
+                    self.waiting.push(Unechoed { typed: typed.to_string(), row, col: col.saturating_add(lead), until: Instant::now() + ECHO_WAIT });
+                }
                 return None;
             }
             return Some(typed.to_string());
         }
         after_prompt(&before)
     }
+}
+
+/// Whether the line now stands at the column it was typed at. The row may
+/// have moved up since, because Enter and the output scroll the screen.
+fn echoed_at(term: &Term, w: &Unechoed) -> bool {
+    let (rows, cols) = term.size();
+    if term.screen().alternate_screen() || term.scroll_offset() > 0 || w.col >= cols {
+        return false;
+    }
+    let extra = ((w.col as usize + w.typed.chars().count() * 2) / cols as usize) as u16;
+    (0..=w.row.min(rows - 1)).any(|r| {
+        let text = term.screen().contents_between(r, w.col, r.saturating_add(extra).min(rows - 1), cols);
+        text.strip_prefix(w.typed.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(['\n', ' ']))
+    })
 }
 
 #[cfg(test)]
@@ -160,6 +217,39 @@ mod tests {
         let t = term_with("Verification code: 123456");
         l.text("123456");
         assert_eq!(l.enter(&t), None);
+    }
+
+    #[test]
+    fn enter_before_the_echo_arrives() {
+        // A slow connection: only "gi" has come back when Enter is pressed.
+        let mut t = Term::new(3, 80, 100);
+        t.feed(b"one\r\ntwo\r\nme@h:~$ ");
+        let mut l = LineTracker::default();
+        l.begin(&t);
+        l.text("gi");
+        t.feed(b"gi");
+        l.begin(&t);
+        l.text("t status");
+        assert_eq!(l.enter(&t), None);
+        assert!(l.arrived(&t).is_empty());
+        t.feed(b"t status\r\nclean\r\nme@h:~$ ");
+        assert_eq!(l.arrived(&t), ["git status"]);
+        assert!(!l.is_waiting() && l.arrived(&t).is_empty(), "once");
+        // Hidden input typed the same way never shows up, so it is never kept.
+        t.feed(b"\r\nVault key: ");
+        l.begin(&t);
+        l.text("hunter2");
+        assert_eq!(l.enter(&t), None);
+        t.feed(b"\r\nwrong key hunter2\r\nme@h:~$ ");
+        assert!(l.arrived(&t).is_empty());
+        // Nor at a password prompt, even if the server did echo it.
+        t.feed(b"\r\nPassword: ");
+        l.begin(&t);
+        l.text("hunter2");
+        assert_eq!(l.enter(&t), None);
+        assert!(l.waiting.iter().all(|w| w.row != t.screen().cursor_position().0 || w.col != 10));
+        t.feed(b"hunter2\r\n");
+        assert!(l.arrived(&t).is_empty());
     }
 
     #[test]

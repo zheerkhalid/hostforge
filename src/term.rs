@@ -125,6 +125,78 @@ impl Term {
     pub fn scroll_offset(&self) -> usize {
         self.screen().scrollback()
     }
+
+    /// The line number (counted from the oldest scrollback line) of a row on screen.
+    pub fn line_of_row(&self, row: u16) -> usize {
+        self.screen().scrollback_len() - self.scroll_offset() + row as usize
+    }
+
+    /// Scrolls so that a line is visible, in the middle when it has to move.
+    pub fn show_line(&mut self, line: usize) {
+        let (rows, len) = (self.size().0 as usize, self.screen().scrollback_len());
+        let top = len - self.scroll_offset();
+        if line < top || line >= top + rows {
+            self.scroll_to((len + rows / 2).saturating_sub(line).min(len));
+        }
+    }
+
+    /// Finds text in the scrollback and on the screen, oldest first, ignoring
+    /// case. A match that wraps onto the next row is not found.
+    pub fn find(&mut self, query: &str) -> Vec<Match> {
+        let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+        let q: Vec<char> = query.chars().map(fold).collect();
+        let mut out = Vec::new();
+        if q.is_empty() {
+            return out;
+        }
+        let (rows, cols) = self.size();
+        let len = self.screen().scrollback_len();
+        let before = self.scroll_offset();
+        let mut line = 0usize;
+        let mut text: Vec<(char, u16)> = Vec::new();
+        while line < len + rows as usize && out.len() < MAX_MATCHES {
+            // `line` becomes the top row (or, on the last page, a row further down).
+            let offset = len.saturating_sub(line);
+            self.parser.screen_mut().set_scrollback(offset);
+            for row in (line + offset - len) as u16..rows {
+                text.clear();
+                for col in 0..cols {
+                    let Some(cell) = self.screen().cell(row, col) else { break };
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let s = cell.contents();
+                    if s.is_empty() {
+                        text.push((' ', col));
+                    }
+                    text.extend(s.chars().map(|c| (fold(c), col)));
+                }
+                let mut i = 0;
+                while i + q.len() <= text.len() {
+                    if text[i..i + q.len()].iter().map(|t| t.0).eq(q.iter().copied()) {
+                        out.push(Match { line, from: text[i].1, to: text[i + q.len() - 1].1 });
+                        i += q.len();
+                    } else {
+                        i += 1;
+                    }
+                }
+                line += 1;
+            }
+        }
+        self.parser.screen_mut().set_scrollback(before);
+        out
+    }
+}
+
+/// Most matches `find` returns.
+const MAX_MATCHES: usize = 10_000;
+
+/// A place where searched text was found: a line and its first and last column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Match {
+    pub line: usize,
+    pub from: u16,
+    pub to: u16,
 }
 
 #[cfg(test)]
@@ -204,6 +276,72 @@ mod tests {
         assert_eq!(t.row_text(0), "line5");
         t.scroll_to(0);
         assert_eq!(t.row_text(1), "line9");
+    }
+
+    #[test]
+    fn find_in_scrollback() {
+        let mut t = Term::new(4, 30, 100);
+        for i in 0..25 {
+            t.feed(format!("line {i}\r\n").as_bytes());
+        }
+        t.feed("日本 Error here, error\r\nlast".as_bytes());
+        t.scroll_to(5);
+        assert_eq!(t.find("error"), [Match { line: 25, from: 5, to: 9 }, Match { line: 25, from: 17, to: 21 }]);
+        assert_eq!(t.scroll_offset(), 5, "searching does not scroll");
+        assert_eq!(t.find("LINE").len(), 25, "every line once");
+        assert_eq!(t.find("line 7"), [Match { line: 7, from: 0, to: 5 }]);
+        assert_eq!(t.find("last").len(), 1);
+        assert!(t.find("").is_empty() && t.find("nothing").is_empty());
+        for line in 0..=26 {
+            t.show_line(line);
+            let row = (0..4).find(|r| t.line_of_row(*r) == line).expect("on screen");
+            assert!(t.row_text(row).starts_with(match line {
+                25 => "日本".to_string(),
+                26 => "last".to_string(),
+                l => format!("line {l}"),
+            }.as_str()));
+        }
+        // On the alternate screen only what is visible is searched.
+        t.feed(b"\x1b[?1049h\x1b[2J\x1b[Hline in vim");
+        assert_eq!(t.find("line").len(), 1);
+    }
+
+    #[test]
+    fn random_output_and_resizes_never_panic() {
+        // The release build stops on a panic, so no server output may cause one.
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let pieces: [&str; 26] = [
+            "\x1b[", "\x1b]0;", "\x07", "\x1b[?1049h", "\x1b[?1049l", "\x1b[r", "\x1b[2;1r", "\x1b[65535;65535H", "\x1b[65535X", "\x1b[65535P", "\x1b[65535@", "\x1b[65535L", "\x1b[65535M", "\x1b[65535S", "\x1b[65535T", "\x1b[3J", "\x1b[2J", "\x1bM", "\x1bc", "日", "é\u{301}",
+            "\r\n", "\t", "\x08", "text", "\x1b[38;2;1;2;3m",
+        ];
+        for _ in 0..60 {
+            let mut t = Term::new(5, 10, 20);
+            for _ in 0..400 {
+                match rnd(12) {
+                    0 => t.resize(rnd(9) as u16, rnd(14) as u16),
+                    1 => t.scroll_to(rnd(40) as usize),
+                    2 => {
+                        let b: Vec<u8> = (0..rnd(12)).map(|_| rnd(256) as u8).collect();
+                        t.feed(&b);
+                    }
+                    3 => t.feed(format!("\x1b[{};{}{}", rnd(30), rnd(30), (b'@' + rnd(60) as u8) as char).as_bytes()),
+                    4 => {
+                        t.find("t");
+                        t.contents();
+                        t.row_text(rnd(6) as u16);
+                        let start = rnd(t.size().1 as u64) as u16; // callers always start inside the row
+                        let _ = t.screen().contents_between(rnd(9) as u16, start, rnd(9) as u16, rnd(14) as u16);
+                    }
+                    _ => t.feed(pieces[rnd(pieces.len() as u64) as usize].as_bytes()),
+                }
+            }
+        }
     }
 
     #[test]

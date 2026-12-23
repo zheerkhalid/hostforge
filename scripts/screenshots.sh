@@ -13,6 +13,7 @@ shot() { # name view [--light]
 }
 shot hosts hosts
 shot terminal history
+shot find find
 shot split split
 shot sftp sftp
 shot hostkey hostkey

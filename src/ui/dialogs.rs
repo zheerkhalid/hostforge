@@ -6,7 +6,7 @@ use super::theme::{pal_ctx, semibold, Icon};
 use super::widgets;
 use crate::import::Imported;
 use crate::keys::{self, ImportError, KeyKind};
-use crate::model::{AuthMethod, Forward, ForwardKind, Host};
+use crate::model::{AuthMethod, Forward, ForwardKind, Host, Store};
 use crate::ssh::{Answer, Prompt};
 use eframe::egui::{self, vec2, Align, Key, Layout, RichText};
 use std::path::PathBuf;
@@ -20,16 +20,26 @@ pub struct PendingPrompt {
     reply: Option<oneshot::Sender<Answer>>,
     inputs: Vec<Zeroizing<String>>,
     remember: bool,
+    /// The question belongs to a saved host, so a password can be kept for it.
+    saved: bool,
     verified: bool,
 }
 
 impl PendingPrompt {
+    pub fn saved_host(mut self, saved: bool) -> PendingPrompt {
+        self.saved = saved;
+        self
+    }
+    /// False once the connection that asked has gone.
+    pub fn is_waiting(&self) -> bool {
+        self.reply.as_ref().is_some_and(|r| !r.is_closed())
+    }
     pub fn new(pane_id: u64, label: String, prompt: Prompt, reply: oneshot::Sender<Answer>) -> PendingPrompt {
         let n = match &prompt {
             Prompt::Interactive { prompts, .. } => prompts.len().max(1),
             _ => 1,
         };
-        PendingPrompt { pane_id, label, prompt, reply: Some(reply), inputs: (0..n).map(|_| Zeroizing::new(String::new())).collect(), remember: true, verified: false }
+        PendingPrompt { pane_id, label, prompt, reply: Some(reply), inputs: (0..n).map(|_| Zeroizing::new(String::new())).collect(), remember: false, saved: false, verified: false }
     }
     fn answer(&mut self, a: Answer) {
         if let Some(r) = self.reply.take() {
@@ -100,6 +110,29 @@ pub fn prompts(app: &mut App, ctx: &egui::Context) {
                 });
             });
         }
+        Prompt::Username { label: who } => {
+            let esc = widgets::modal(ctx, "prompt", 440.0, |ui| {
+                widgets::modal_title(ui, "User name");
+                widgets::para(ui, &format!("Sign in to {who} as:"));
+                let r = widgets::text_field(ui, &mut pp.inputs[0], "root", f32::INFINITY);
+                if !r.has_focus() {
+                    r.request_focus();
+                }
+                let filled = !pp.inputs[0].trim().is_empty();
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if (widgets::primary_button(ui, "Continue", filled).clicked() || enter) && filled {
+                        done = Some(Answer::Secret { value: std::mem::take(&mut pp.inputs[0]), remember: false });
+                    }
+                    if widgets::button(ui, "Cancel").clicked() {
+                        done = Some(Answer::No);
+                    }
+                });
+            });
+            if esc && done.is_none() {
+                done = Some(Answer::No);
+            }
+        }
         Prompt::Password { label: who, retry } | Prompt::Passphrase { key_name: who, retry } => {
             let is_pw = matches!(pp.prompt, Prompt::Password { .. });
             let esc = widgets::modal(ctx, "prompt", 440.0, |ui| {
@@ -113,7 +146,9 @@ pub fn prompts(app: &mut App, ctx: &egui::Context) {
                 if !r.has_focus() {
                     r.request_focus();
                 }
-                ui.checkbox(&mut pp.remember, if is_pw { "Save in the keychain (only if it works)" } else { "Remember the passphrase in the keychain" });
+                if pp.saved || !is_pw {
+                    ui.checkbox(&mut pp.remember, if is_pw { "Save in the keychain (only if it works)" } else { "Remember the passphrase in the keychain" });
+                }
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if widgets::primary_button(ui, "Connect", true).clicked() || enter {
@@ -168,6 +203,8 @@ pub enum Dialog {
     Welcome,
     Info(String),
     ConfirmCloseTab(usize),
+    /// The window is being closed while this many terminals and tunnels run.
+    ConfirmQuit(usize),
     ConfirmPaste { tab: usize, pane: usize, text: Zeroizing<String> },
     DeleteHost(String),
     RenameTab(usize, String),
@@ -270,6 +307,20 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
             });
             keep &= !esc;
         }
+        Dialog::ConfirmQuit(n) => {
+            let esc = widgets::modal(ctx, "quit", 440.0, |ui| {
+                widgets::modal_title(ui, "Close HostForge?");
+                widgets::para(ui, &format!("{n} terminal(s) or tunnel(s) are still connected. Closing the window ends them and stops the programs running in them."));
+                let (ok, cancel) = buttons(ui, "Close HostForge", true, true);
+                if ok || enter {
+                    app.quit_confirmed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    keep = false;
+                }
+                keep &= !cancel;
+            });
+            keep &= !esc;
+        }
         Dialog::ConfirmPaste { tab, pane, text } => {
             let lines = text.split(['\r', '\n']).filter(|l| !l.is_empty()).count().max(1);
             let esc = widgets::modal(ctx, "paste", 520.0, |ui| {
@@ -304,6 +355,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                         v.data.passwords.remove(&id);
                         v.data.history.remove(&id);
                     }
+                    app.drop_orphan_forwards();
                     app.save_store();
                     app.save_vault();
                     app.editor = None;
@@ -344,8 +396,8 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                                 if let Some(k) = &it.identity_file {
                                     sub.push_str(&format!(" · key {}", k.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()));
                                 }
-                                if let Some(j) = &it.jump {
-                                    sub.push_str(&format!(" · via {j}"));
+                                if !it.jump.is_empty() {
+                                    sub.push_str(&format!(" · via {}", it.jump.join(", ")));
                                 }
                                 if exists {
                                     sub.push_str(" · already saved");
@@ -393,7 +445,7 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                             vault: app.vault_data().cloned().unwrap_or_default(),
                             known_hosts: std::fs::read_to_string(crate::paths::known_hosts_file()).unwrap_or_default(),
                         };
-                        match crate::backup::export(&b, pw1, crate::crypto::KdfParams::STRONG).and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string())) {
+                        match crate::backup::export(&b, pw1, crate::crypto::KdfParams::STRONG).and_then(|bytes| crate::paths::write_atomic(&path, &bytes).map_err(|e| e.to_string())) {
                             Ok(()) => {
                                 app.toast(ctx, "Backup saved", false);
                                 keep = false;
@@ -677,23 +729,30 @@ pub fn dialogs(app: &mut App, ctx: &egui::Context) {
                 widgets::label_row(ui, "Type", |ui| {
                     ui.radio_value(&mut rule.kind, ForwardKind::Local, "Local (-L)");
                     ui.radio_value(&mut rule.kind, ForwardKind::Remote, "Remote (-R)");
+                    ui.radio_value(&mut rule.kind, ForwardKind::Dynamic, "Dynamic (-D, SOCKS5 proxy)");
                 });
-                let (a, b) = if rule.kind == ForwardKind::Local { ("Listen on this PC", "Destination (from the server)") } else { ("Listen on the server", "Destination (from this PC)") };
+                let (a, b) = if rule.kind == ForwardKind::Remote { ("Listen on the server", "Destination (from this PC)") } else { ("Listen on this PC", "Destination (from the server)") };
                 widgets::label_row(ui, a, |ui| {
                     widgets::text_field(ui, &mut rule.bind_addr, "127.0.0.1", 200.0);
                     ui.add(egui::DragValue::new(&mut rule.bind_port).range(1..=65535));
                 });
-                widgets::label_row(ui, b, |ui| {
-                    widgets::text_field(ui, &mut rule.dest_host, "127.0.0.1", 200.0);
-                    ui.add(egui::DragValue::new(&mut rule.dest_port).range(1..=65535));
-                });
+                if rule.kind == ForwardKind::Dynamic {
+                    widgets::note(ui, Icon::INFO, p.info, &format!("Set a browser or program to use the SOCKS5 proxy {}:{}. Its connections then go out from the server, which also looks up the names.", rule.bind_addr, rule.bind_port));
+                } else {
+                    widgets::label_row(ui, b, |ui| {
+                        widgets::text_field(ui, &mut rule.dest_host, "127.0.0.1", 200.0);
+                        ui.add(egui::DragValue::new(&mut rule.dest_port).range(1..=65535));
+                    });
+                }
                 ui.checkbox(&mut rule.with_terminal, "Start together with the host's first terminal tab");
-                if rule.kind == ForwardKind::Local && rule.bind_addr != "127.0.0.1" && rule.bind_addr != "localhost" {
+                if rule.kind != ForwardKind::Remote && rule.bind_addr != "127.0.0.1" && rule.bind_addr != "localhost" {
                     widgets::note(ui, Icon::WARNING, p.warn, "Listening on an address other than 127.0.0.1 lets other computers on your network use this tunnel.");
                 }
                 let (ok, cancel) = buttons(ui, "Save", !rule.host_id.is_empty(), false);
                 if ok {
                     let r = rule.clone();
+                    // A tunnel that runs with the old settings would no longer match the page.
+                    app.forwards.remove(&r.id);
                     match app.store.forwards.iter_mut().find(|f| f.id == r.id) {
                         Some(f) => *f = r,
                         None => app.store.forwards.push(r),
@@ -753,7 +812,7 @@ fn apply_import(app: &mut App, items: &[Imported], checked: &[bool]) -> String {
     let mut keys_added = 0;
     let mut skipped_keys = Vec::new();
     let mut alias_ids: Vec<(String, String)> = Vec::new();
-    let mut pending_jumps: Vec<(String, String)> = Vec::new();
+    let mut pending_jumps: Vec<(String, Vec<String>)> = Vec::new();
     for (it, _) in items.iter().zip(checked).filter(|(_, c)| **c) {
         if let Some(existing) = app.store.hosts.iter().find(|h| h.address.eq_ignore_ascii_case(&it.host.address) && h.port == it.host.port && h.username == it.host.username) {
             alias_ids.push((it.alias.clone(), existing.id.clone()));
@@ -800,8 +859,8 @@ fn apply_import(app: &mut App, items: &[Imported], checked: &[bool]) -> String {
             }
         }
         alias_ids.push((it.alias.clone(), h.id.clone()));
-        if let Some(j) = &it.jump {
-            pending_jumps.push((h.id.clone(), j.clone()));
+        if !it.jump.is_empty() {
+            pending_jumps.push((h.id.clone(), it.jump.clone()));
         }
         if !h.group.is_empty() && !app.store.groups.contains(&h.group) {
             app.store.groups.push(h.group.clone());
@@ -809,24 +868,8 @@ fn apply_import(app: &mut App, items: &[Imported], checked: &[bool]) -> String {
         app.store.hosts.push(h);
         added += 1;
     }
-    for (host_id, jump) in pending_jumps {
-        let target = alias_ids.iter().find(|(a, _)| *a == jump).map(|(_, id)| id.clone()).or_else(|| app.store.hosts.iter().find(|h| h.name == jump).map(|h| h.id.clone()));
-        let jid = match target {
-            Some(id) => id,
-            None => {
-                let (user, host, port) = crate::import::parse_destination(&jump);
-                let j = Host { name: jump.clone(), address: host, username: user, port, group: "Imported".into(), ..Default::default() };
-                let id = j.id.clone();
-                app.store.hosts.push(j);
-                added += 1;
-                id
-            }
-        };
-        if jid != host_id {
-            if let Some(h) = app.store.host_mut(&host_id) {
-                h.jump = Some(jid);
-            }
-        }
+    for (host_id, jumps) in pending_jumps {
+        added += link_jumps(&mut app.store, &host_id, &jumps, &alias_ids);
     }
     app.store.hosts.sort_by_key(|h| h.display_name().to_lowercase());
     app.save_store();
@@ -836,4 +879,58 @@ fn apply_import(app: &mut App, items: &[Imported], checked: &[bool]) -> String {
         msg.push_str(&format!(" Could not read: {}. Import those keys on the Keychain page.", skipped_keys.join(", ")));
     }
     msg
+}
+
+/// Connects a host to its ProxyJump list (`a,b` = through a, then b). Hops that
+/// are not saved yet are added. Returns how many were.
+fn link_jumps(store: &mut Store, host_id: &str, jumps: &[String], alias_ids: &[(String, String)]) -> usize {
+    let mut added = 0;
+    let mut before: Option<String> = None;
+    for jump in jumps {
+        let known = alias_ids.iter().find(|(a, _)| a == jump).map(|(_, id)| id.clone()).or_else(|| store.hosts.iter().find(|h| &h.name == jump).map(|h| h.id.clone()));
+        let id = match known {
+            // A saved hop that already goes the same way (or directly, when it is first) is used as it is.
+            Some(id) if before.is_none() || store.host(&id).is_some_and(|h| h.jump == before) => id,
+            known => {
+                let mut j = match known.and_then(|id| store.host(&id).cloned()) {
+                    Some(h) => Host { id: crate::model::new_id(), name: format!("{} (jump)", h.display_name()), ..h },
+                    None => {
+                        let (username, address, port) = crate::import::parse_destination(jump);
+                        Host { name: jump.clone(), address, username, port, group: "Imported".into(), ..Default::default() }
+                    }
+                };
+                j.jump = before.clone();
+                let id = j.id.clone();
+                store.hosts.push(j);
+                added += 1;
+                id
+            }
+        };
+        before = Some(id);
+    }
+    if let (Some(last), Some(h)) = (before.filter(|b| b != host_id), store.host_mut(host_id)) {
+        h.jump = Some(last);
+    }
+    added
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proxyjump_list_becomes_a_chain_in_the_right_order() {
+        let mut s = Store::default();
+        s.hosts.push(Host { id: "t".into(), name: "target".into(), ..Default::default() });
+        s.hosts.push(Host { id: "a".into(), name: "outer".into(), ..Default::default() });
+        let n = link_jumps(&mut s, "t", &["outer".into(), "me@middle.test:2200".into()], &[("outer".into(), "a".into())]);
+        assert_eq!(n, 1);
+        let chain = s.jump_chain("t").unwrap();
+        assert_eq!(chain.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["outer", "me@middle.test:2200"]);
+        assert_eq!((chain[1].username.as_str(), chain[1].port), ("me", 2200));
+        // A single jump host is linked directly.
+        s.hosts.push(Host { id: "u".into(), name: "other".into(), ..Default::default() });
+        assert_eq!(link_jumps(&mut s, "u", &["outer".into()], &[]), 0);
+        assert_eq!(s.host("u").unwrap().jump.as_deref(), Some("a"));
+    }
 }

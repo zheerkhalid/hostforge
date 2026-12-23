@@ -185,12 +185,13 @@ async fn download_file(s: &SftpSession, remote: &str, local: &Path, pr: &Progres
     }
     .await;
     drop(dst);
-    if let Err(e) = res {
+    // The rename replaces an existing file in one step: if it fails (the file
+    // is open in another program), the old file is still there.
+    let res = res.and_then(|_| std::fs::rename(&part, local).map_err(|e| format!("Could not replace {}: {e}", local.display())));
+    if res.is_err() {
         let _ = std::fs::remove_file(&part);
-        return Err(e);
     }
-    let _ = std::fs::remove_file(local);
-    std::fs::rename(&part, local).map_err(|e| e.to_string())
+    res
 }
 
 async fn remote_size(s: &SftpSession, path: &str, depth: u32) -> u64 {

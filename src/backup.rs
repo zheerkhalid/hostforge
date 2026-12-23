@@ -35,21 +35,44 @@ pub fn import(bytes: &[u8], password: &str) -> Result<Backup, String> {
     serde_json::from_slice(&plain).map_err(|_| "The backup is damaged.".to_string())
 }
 
-/// Adds everything from `b` to the current data. Items with the same id are replaced.
+/// Adds everything from `b` to the current data. Items with the same id are
+/// replaced. Returns how many hosts and keys are new.
 pub fn merge(store: &mut Store, vault: &mut VaultData, b: &Backup) -> (usize, usize) {
+    // A key that is already here under another id: the restored hosts must use that one.
+    let mut same_key: std::collections::HashMap<&str, String> = Default::default();
+    let mut keys = 0;
+    for k in &b.vault.keys {
+        if vault.keys.iter().any(|x| x.id == k.id) {
+            continue;
+        }
+        match vault.keys.iter().find(|x| x.fingerprint == k.fingerprint) {
+            Some(x) => {
+                same_key.insert(&k.id, x.id.clone());
+            }
+            None => {
+                vault.keys.push(k.clone());
+                keys += 1;
+            }
+        }
+    }
     let mut hosts = 0;
     for h in &b.store.hosts {
+        let mut h = h.clone();
+        if let Some(id) = h.key_id.as_deref().and_then(|k| same_key.get(k)) {
+            h.key_id = Some(id.clone());
+        }
         match store.hosts.iter_mut().find(|x| x.id == h.id) {
-            Some(x) => *x = h.clone(),
+            Some(x) => *x = h,
             None => {
-                store.hosts.push(h.clone());
+                store.hosts.push(h);
                 hosts += 1;
             }
         }
     }
     for f in &b.store.forwards {
-        if !store.forwards.iter().any(|x| x.id == f.id) {
-            store.forwards.push(f.clone());
+        match store.forwards.iter_mut().find(|x| x.id == f.id) {
+            Some(x) => *x = f.clone(),
+            None => store.forwards.push(f.clone()),
         }
     }
     for g in &b.store.groups {
@@ -57,25 +80,17 @@ pub fn merge(store: &mut Store, vault: &mut VaultData, b: &Backup) -> (usize, us
             store.groups.push(g.clone());
         }
     }
-    let mut keys = 0;
-    for k in &b.vault.keys {
-        if !vault.keys.iter().any(|x| x.id == k.id || x.fingerprint == k.fingerprint) {
-            vault.keys.push(k.clone());
-            keys += 1;
-        }
-    }
     for (id, pw) in &b.vault.passwords {
         vault.passwords.insert(id.clone(), pw.clone());
     }
     for s in &b.vault.snippets {
-        if !vault.snippets.iter().any(|x| x.id == s.id) {
-            vault.snippets.push(s.clone());
+        match vault.snippets.iter_mut().find(|x| x.id == s.id) {
+            Some(x) => *x = s.clone(),
+            None => vault.snippets.push(s.clone()),
         }
     }
     for (id, list) in &b.vault.history {
-        for e in list {
-            vault.record(id, &e.cmd);
-        }
+        vault.merge_history(id, list);
     }
     (hosts, keys)
 }
@@ -101,8 +116,39 @@ mod tests {
         assert_eq!(merge(&mut store, &mut vault, &back), (1, 0));
         assert_eq!(vault.passwords["h1"], "backup-secret-pw");
         assert_eq!(vault.history["h1"][0].cmd, "uptime");
+        // The time and the count of a command survive.
+        assert_eq!(vault.history["h1"], b.vault.history["h1"]);
         // Merging again adds nothing new.
         assert_eq!(merge(&mut store, &mut vault, &back), (0, 0));
         assert!(export(&b, "short", KdfParams::TEST).is_err());
+        assert_eq!(vault.history["h1"], b.vault.history["h1"]);
+    }
+
+    #[test]
+    fn restored_hosts_use_the_key_that_is_already_here() {
+        let key = |id: &str| {
+            let mut k = crate::vault::KeyEntry::default();
+            k.id = id.into();
+            k.fingerprint = "SHA256:same".into();
+            k
+        };
+        let mut b = Backup::default();
+        b.vault.keys.push(key("old-id"));
+        b.store.hosts.push(Host { id: "h".into(), key_id: Some("old-id".into()), ..Default::default() });
+        let (mut store, mut vault) = (Store::default(), VaultData::default());
+        vault.keys.push(key("new-id"));
+        assert_eq!(merge(&mut store, &mut vault, &b), (1, 0));
+        assert!(vault.key(store.hosts[0].key_id.as_deref().unwrap()).is_some(), "the host points at a key that does not exist");
+    }
+
+    #[test]
+    fn older_history_from_a_backup_goes_below_newer_commands() {
+        let e = |cmd: &str, last: i64, count: u32| crate::vault::HistoryEntry { cmd: cmd.into(), last, count };
+        let mut b = Backup::default();
+        b.vault.history.insert("h".into(), vec![e("old", 10, 1), e("both", 20, 7)]);
+        let mut vault = VaultData::default();
+        vault.history.insert("h".into(), vec![e("both", 50, 2), e("new", 60, 1)]);
+        merge(&mut Store::default(), &mut vault, &b);
+        assert_eq!(vault.history["h"], [e("old", 10, 1), e("both", 50, 7), e("new", 60, 1)]);
     }
 }
