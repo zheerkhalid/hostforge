@@ -4,6 +4,15 @@ All notable changes to HostForge are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-23
+
+### Fixed
+
+- After copying files in HostForge and then other files in Explorer, *Paste* in HostForge used the
+  first ones. It now always takes what was copied last.
+- Copying files a second time, or closing HostForge after copying files, could empty the clipboard,
+  even when another program had put something there meanwhile.
+
 ## [1.2.0] - 2026-12-23
 
 ### Added

@@ -22,7 +22,7 @@ Save your servers once with their passwords or keys, open each one in a tab with
   <img alt="Keychain" src="https://img.shields.io/badge/keychain-DPAPI%20%2B%20Argon2id-10C98F?style=flat-square" />
   <img alt="Host keys" src="https://img.shields.io/badge/host%20keys-strict-10C98F?style=flat-square" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-171%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-172%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -206,7 +206,7 @@ All screenshots are from `--demo` mode: the servers, addresses and keys are inve
 | File | What it is |
 |---|---|
 | [`HostForge-Setup.exe`](https://github.com/zheerkhalid/hostforge/releases/latest/download/HostForge-Setup.exe) | Installer for the current user. No administrator rights needed |
-| [`HostForge-1.2.0-portable-x64.zip`](https://github.com/zheerkhalid/hostforge/releases/latest) | Portable: unzip anywhere. Hosts, keychain and settings stay in the `data` folder next to the EXE |
+| [`HostForge-1.2.1-portable-x64.zip`](https://github.com/zheerkhalid/hostforge/releases/latest) | Portable: unzip anywhere. Hosts, keychain and settings stay in the `data` folder next to the EXE |
 | [`HostForge.exe`](https://github.com/zheerkhalid/hostforge/releases/latest/download/HostForge.exe) | The program on its own; data goes to `%APPDATA%\HostForge` |
 
 Windows 10 or 11, 64-bit. One EXE, nothing else to install.

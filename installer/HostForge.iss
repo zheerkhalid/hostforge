@@ -2,7 +2,7 @@
 ; No file associations, services or startup entries are registered.
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.2.1"
 #endif
 ; Where cargo put the build (scripts\package.ps1 passes CARGO_TARGET_DIR when it is set).
 #ifndef TargetDir

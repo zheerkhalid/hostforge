@@ -23,7 +23,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
-use windows::Win32::System::Ole::{DoDragDrop, IDropSource, IDropSource_Impl, OleGetClipboard, OleInitialize, OleIsCurrentClipboard, OleSetClipboard, ReleaseStgMedium, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
+use windows::Win32::System::Ole::{DoDragDrop, IDropSource, IDropSource_Impl, OleGetClipboard, OleInitialize, OleSetClipboard, ReleaseStgMedium, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{DragQueryFileW, IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc, DROPFILES, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW, HDROP};
 
@@ -573,6 +573,18 @@ pub fn drag(o: &IDataObject) -> bool {
 
 // ---- Clipboard -------------------------------------------------------------------------------
 
+/// Whether the clipboard still holds this object. Windows says "no" with
+/// S_FALSE, a success code, which the wrapper in the `windows` crate cannot tell
+/// from "yes": taken for "yes", HostForge would paste old files and clear what
+/// another program copied.
+fn on_clipboard(o: &IDataObject) -> bool {
+    #[link(name = "ole32")]
+    extern "system" {
+        fn OleIsCurrentClipboard(o: *mut std::ffi::c_void) -> windows::core::HRESULT;
+    }
+    unsafe { OleIsCurrentClipboard(o.as_raw()) == S_OK }
+}
+
 /// Files offered to other programs by "Copy". Withdrawn when HostForge ends.
 pub struct Clip(IDataObject);
 
@@ -587,7 +599,7 @@ pub fn copy(o: IDataObject) -> std::result::Result<Clip, String> {
 impl Clip {
     /// Still what "Paste" would give.
     pub fn is_current(&self) -> bool {
-        unsafe { OleIsCurrentClipboard(&self.0) }.is_ok_and(|_| true)
+        on_clipboard(&self.0)
     }
 }
 
@@ -790,6 +802,18 @@ mod tests {
             assert_eq!(files_in(&o), p);
             let feed = Arc::new(Fake { items: Default::default(), threads: Default::default(), opened: Default::default(), cut: 0, gone: Default::default() });
             assert!(files_in(&server_files(feed).unwrap()).is_empty());
+        });
+    }
+
+    /// Only asks who owns the clipboard: its contents are not read or changed.
+    #[test]
+    fn files_that_are_not_on_the_clipboard_are_not_taken_for_current() {
+        sta(|| unsafe {
+            OleInitialize(None).unwrap();
+            let o = local_files(vec![PathBuf::from(r"C:\a.txt")]).unwrap();
+            assert!(windows::Win32::System::Ole::OleIsCurrentClipboard(&o).is_ok(), "the wrapper calls this a success");
+            assert!(!on_clipboard(&o));
+            windows::Win32::System::Ole::OleUninitialize();
         });
     }
 

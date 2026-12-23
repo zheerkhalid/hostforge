@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "hostforge"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "argon2 0.5.3",
  "chacha20poly1305",
